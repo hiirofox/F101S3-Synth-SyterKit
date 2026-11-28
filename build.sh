@@ -13,7 +13,7 @@ make O="$app_out" yuzukineko_rv32_synthapp_defconfig
 make O="$app_out" -j"$jobs" synthapp
 
 payload="$app_out/build/yuzukineko/app_dram/synthapp/synthapp_dram"
-python3 SynthApp/pack_fard.py \
+python3 tools/pack_fard.py \
     --spl out/build/yuzukineko/app_sram/flash-boot/flash-boot_spi.bin \
     --elf "$payload.elf" --payload "$payload.bin" \
     --fard out/SynthApp.fard.bin --flash out/yuzukineko-synthapp-flash.bin

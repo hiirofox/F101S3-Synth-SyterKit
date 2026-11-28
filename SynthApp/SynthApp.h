@@ -4,7 +4,7 @@
 extern "C" {
 #endif
 
-int SynthApp(void);
+	int SynthApp(void);
 
 #ifdef __cplusplus
 }
