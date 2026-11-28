@@ -29,7 +29,8 @@ ifneq ($(strip $(apps)),)
 .PHONY: $(apps)
 $(apps): image-prereqs
 ifeq ($(make_dry_run),)
-	+@$(MAKE) -f $(srctree)/scripts/Makefile.image APP=$@
+	+@$(MAKE) -f $(srctree)/scripts/Makefile.image APP=$@ \
+		app_image_libs="$(strip $($@-image-libs))"
 else
 	@echo "  MAKE     scripts/Makefile.image APP=$@"
 endif

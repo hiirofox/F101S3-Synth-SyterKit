@@ -184,12 +184,13 @@ dram_bin := $(app_dir)/$(APP)_dram.bin
 all: $(dram_bin)
 	@echo "Images are in $(app_rel_dir)"
 
-$(dram_elf): $(link_prerequisites) $(bin_lds)
+$(dram_elf): $(link_prerequisites) $(bin_lds) $(app_image_libs)
 	@mkdir -p $(dir $@)
 	@echo "  LD      $(app_rel_dir)/$(APP)_dram.elf"
 	@$(CC) $(link_flags) \
 		-Wl,--whole-archive $(link_objects) \
-		-Wl,--no-whole-archive $(app_rust_input) -lgcc \
+		-Wl,--no-whole-archive $(app_rust_input) \
+		-Wl,--start-group $(app_image_libs) -lgcc -Wl,--end-group \
 		-T$(bin_lds) -Wl,-Map,$(@:.elf=.map) -o $@
 	@cd $(objtree) && $(SIZE) -B -x $(app_rel_dir)/$(APP)_dram.elf
 

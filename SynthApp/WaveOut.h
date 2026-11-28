@@ -22,9 +22,9 @@ public:
 	void Init(float sampleRate = 48000.0f, int blockSize = 512, int numBlocks = 2)
 	{
 		Close();
-		if (owner_ || sampleRate != 48000.0f || blockSize < 8 ||
-		    blockSize > MaxBlockFrames || numBlocks < 2 || numBlocks > MaxBlocks) {
-			printf("WaveOut: expected 48000 Hz, 8-1024 frames, 2-8 blocks, and idle I2S0\n");
+		if (owner_ || blockSize < 8 || blockSize > MaxBlockFrames ||
+		    numBlocks < 2 || numBlocks > MaxBlocks) {
+			printf("WaveOut: expected 8-1024 frames, 2-8 blocks, and idle I2S0\n");
 			return;
 		}
 
@@ -42,11 +42,6 @@ public:
 			return;
 		}
 
-		if (!EnableAudioClock()) {
-			printf("WaveOut: PLL_AUDIO1 unavailable\n");
-			return;
-		}
-
 		Reg(Ccu + 0x070c) |= 1u | (1u << 16); // DMA bus gate and reset release
 		Reg(Ccu + 0x0804) |= 1u;              // DMA MBUS gate
 		IoFence();
@@ -55,6 +50,30 @@ public:
 			return;
 		}
 
+		const ClockPlan* clock = &DefaultClock;
+		if (sampleRate != DefaultClock.rate) {
+			for (const ClockPlan& plan : OtherClocks) {
+				if (sampleRate == plan.rate) {
+					clock = &plan;
+					break;
+				}
+			}
+			if (clock == &DefaultClock)
+				printf("WaveOut: unsupported sample rate, falling back to 48000 Hz\n");
+		}
+
+		if (clock->fractional && !EnableAudioClock(true)) {
+			printf("WaveOut: 44.1 kHz PLL unavailable, falling back to 48000 Hz\n");
+			clock = &DefaultClock;
+		}
+		if (!clock->fractional && !EnableAudioClock(false)) {
+			printf("WaveOut: PLL_AUDIO1 unavailable\n");
+			return;
+		}
+
+		sampleRate_ = clock->rate;
+		reportedXrun_ = false;
+		suppressedXruns_ = 0;
 		blockFrames_ = blockSize;
 		numBlocks_ = numBlocks;
 		owner_ = this;
@@ -63,7 +82,7 @@ public:
 		Reg(Dma + 0x00) &= ~0xffu; // Poll the channels without routing interrupts.
 		Reg(Dma + 0x10) = 0xffu;
 
-		ConfigureI2s();
+		ConfigureI2s(*clock);
 		ConfigureRing(tx_, true, blockBytes);
 		ConfigureRing(rx_, false, blockBytes);
 		StartChannel(RxDma, rx_);
@@ -89,8 +108,8 @@ public:
 			const uint32_t txReady = Pending(TxDma, tx_);
 			const uint32_t rxReady = Pending(RxDma, rx_);
 			if (txReady >= numBlocks_ || rxReady >= numBlocks_) {
-				Fail("DMA ring overrun or underrun");
-				return;
+				RecoverXrun();
+				continue;
 			}
 
 			bool progressed = false;
@@ -107,8 +126,8 @@ public:
 				}
 				Clean(frames, blockFrames_ * sizeof(Frame));
 				if (Pending(TxDma, tx_) >= numBlocks_) {
-					Fail("DMA caught up with playback");
-					return;
+					RecoverXrun();
+					continue;
 				}
 				written += count;
 				Advance(tx_, count);
@@ -127,8 +146,8 @@ public:
 						inr[read + i] = Decode(frame.right);
 				}
 				if (Pending(RxDma, rx_) >= numBlocks_) {
-					Fail("DMA caught up with capture");
-					return;
+					RecoverXrun();
+					continue;
 				}
 				read += count;
 				Advance(rx_, count);
@@ -166,6 +185,7 @@ public:
 	}
 
 	bool IsOpen() const { return open_; }
+	unsigned GetSampleRate() const { return open_ ? sampleRate_ : 0; }
 
 private:
 	static constexpr uintptr_t Ccu = 0x02001000;
@@ -194,6 +214,24 @@ private:
 
 	static constexpr uint32_t MasterI2s = (1u << 18) | (1u << 17) | (1u << 4);
 	static constexpr uint32_t DmaRequests = (1u << 7) | (1u << 3);
+
+	struct ClockPlan {
+		unsigned rate;
+		uint8_t bclk;
+		uint8_t mclk;
+		bool fractional;
+	};
+
+	// Divider encodings from the I2S0 CLKDIV register. BCLK is always 64 × Fs.
+	// MCLK is 256 × Fs except at 32 kHz (384 ×) and 192 kHz (128 ×).
+	static constexpr ClockPlan DefaultClock{48000, 5, 2, false};
+	static constexpr ClockPlan OtherClocks[] = {
+		{8000, 10, 6, false}, {12000, 9, 5, false}, {16000, 8, 4, false},
+		{24000, 7, 3, false}, {32000, 6, 2, false}, {96000, 3, 1, false},
+		{192000, 2, 1, false},
+		{11025, 11, 7, true}, {22050, 9, 5, true}, {44100, 7, 3, true},
+		{88200, 5, 2, true}, {176400, 3, 1, true},
+	};
 
 	struct Frame {
 		int32_t left;
@@ -242,7 +280,7 @@ private:
 		invalidate_dcache_range(start, start + bytes);
 	}
 
-	static bool EnableAudioClock()
+	static bool EnableAudioClock(bool fractional)
 	{
 		constexpr uintptr_t pll = Ccu + 0x0080;
 		constexpr uint32_t enable = 1u << 31;
@@ -250,11 +288,17 @@ private:
 		constexpr uint32_t lockEnable = 1u << 29;
 		constexpr uint32_t locked = 1u << 28;
 		constexpr uint32_t gate = 1u << 27;
-		constexpr uint32_t factors = (127u << 8) | (4u << 20); // 24 MHz × 128 / 5
-		constexpr uint32_t factorMask = (0xffu << 8) | (7u << 20) | (1u << 24);
+		constexpr uint32_t sdm = 1u << 24;
+		constexpr uintptr_t pattern0 = Ccu + 0x0180;
+		constexpr uint32_t audio441Pattern = 0xc000a234; // F101 SDK PLL_AUDIO1 SSC.
+		constexpr uint32_t factorMask = (0xffu << 8) | (7u << 20) | sdm;
+		// The DIV5 output has a programmable divider. Use /3 in SSC mode.
+		const uint32_t factors = fractional ? ((89u << 8) | (2u << 20) | sdm)
+		                                    : ((127u << 8) | (4u << 20));
 		const uint32_t current = Reg(pll);
 
 		if ((current & factorMask) != factors ||
+		    (fractional && Reg(pattern0) != audio441Pattern) ||
 		    (current & (enable | ldo | gate | locked)) != (enable | ldo | gate | locked)) {
 			// Avoid retuning a PLL currently feeding the PSRAM or its bus.
 			if (((Reg(Ccu + 0x0800) >> 24) & 7u) == 3u ||
@@ -264,7 +308,12 @@ private:
 			const uint32_t config =
 				(current & ~(enable | locked | lockEnable | gate | factorMask)) |
 				factors | ldo;
-			Reg(pll) = config;
+			Reg(pll) = config & ~sdm;
+			if (fractional) {
+				Reg(pattern0) = audio441Pattern;
+				Reg(pattern0 + 4) = 0;
+			}
+			IoFence();
 			const uint64_t settle = time_us();
 			while (time_us() - settle < 20) {}
 			Reg(pll) = config | enable | lockEnable;
@@ -278,10 +327,11 @@ private:
 		return true;
 	}
 
-	void ConfigureI2s()
+	void ConfigureI2s(const ClockPlan& clock)
 	{
-		// PLL_AUDIO1_DIV5 = 614.4 MHz, I2S0 module clock = 614.4 / 25 MHz.
-		Reg(Ccu + 0x0a10) = (1u << 31) | (1u << 24) | 24u;
+		// 3072 / 5 / 25 = 24.576 MHz, or 2167.6032 / 3 / 16 = 45.1584 MHz.
+		const uint32_t moduleDivider = clock.fractional ? 16u : 25u;
+		Reg(Ccu + 0x0a10) = (1u << 31) | (1u << 24) | (moduleDivider - 1);
 		Reg(Ccu + 0x0a20) |= 1u;
 		Reg(Ccu + 0x0a20) &= ~(1u << 16);
 		Reg(Ccu + 0x0a20) |= 1u << 16;
@@ -289,14 +339,14 @@ private:
 
 		Reg(I2s + Control) = MasterI2s;
 		Reg(I2s + IntCtl) = 0;
-		Reg(I2s + Format0) = (31u << 8) | (7u << 4) | 7u;
+		Reg(I2s + Format0) = (1u << 19) | (31u << 8) | (7u << 4) | 7u; // Invert LRCK.
 		Reg(I2s + Format1) = 0;
 		Reg(I2s + ChannelCfg) = (1u << 4) | 1u;
 		Reg(I2s + TxSelect) = (1u << 20) | (1u << 16) | 3u;
 		Reg(I2s + TxMap) = 0x10;
 		Reg(I2s + RxSelect) = (1u << 20) | (1u << 16);
 		Reg(I2s + RxMap) = 0x0100; // SDI0, channels 0 and 1.
-		Reg(I2s + ClockDiv) = (1u << 8) | (5u << 4) | 2u; // BCLK /8, MCLK /2.
+		Reg(I2s + ClockDiv) = (1u << 8) | (uint32_t(clock.bclk) << 4) | clock.mclk;
 		constexpr uint32_t fifo = (0x40u << 12) | (3u << 4) | (1u << 2) | 1u;
 		Reg(I2s + FifoCtl) = fifo | (1u << 25) | (1u << 24);
 		Reg(I2s + TxCount) = 0;
@@ -398,6 +448,38 @@ private:
 		return static_cast<float>(value) * (1.0f / 2147483648.0f);
 	}
 
+	void KeepNewestPeriod(uintptr_t channel, Ring& ring)
+	{
+		const uint32_t pending = Pending(channel, ring);
+		if (pending < numBlocks_)
+			return;
+
+		// A full lap means the oldest slot is already active or overwritten.
+		// Leave the latest completed slot available and keep the DMA running.
+		const uint32_t skip = pending - 1;
+		ring.handled += skip;
+		ring.slot = (ring.slot + skip % numBlocks_) % numBlocks_;
+		ring.offset = 0;
+	}
+
+	void RecoverXrun()
+	{
+		const uint64_t now = time_us();
+		if (!reportedXrun_ || now - lastXrunReport_ >= 1000000) {
+			printf("WaveOut: xrun (TX pending=%u, RX pending=%u, suppressed=%u), continuing\n",
+			       Pending(TxDma, tx_), Pending(RxDma, rx_), suppressedXruns_);
+			lastXrunReport_ = time_us();
+			reportedXrun_ = true;
+			suppressedXruns_ = 0;
+		} else {
+			++suppressedXruns_;
+		}
+
+		// Read fresh counters after the UART write, which can span a DMA period.
+		KeepNewestPeriod(TxDma, tx_);
+		KeepNewestPeriod(RxDma, rx_);
+	}
+
 	void Fail(const char* reason)
 	{
 		const uint32_t tx = Pending(TxDma, tx_);
@@ -414,6 +496,10 @@ private:
 	Ring tx_;
 	Ring rx_;
 	bool open_ = false;
+	bool reportedXrun_ = false;
+	unsigned sampleRate_ = 0;
+	unsigned suppressedXruns_ = 0;
+	uint64_t lastXrunReport_ = 0;
 	int blockFrames_ = 0;
 	unsigned numBlocks_ = 0;
 	unsigned stride_ = 0;

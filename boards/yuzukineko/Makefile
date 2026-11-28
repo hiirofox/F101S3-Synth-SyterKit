@@ -24,12 +24,19 @@ obj-$(CONFIG_ARCH_BOOT) += arch_boot/arch_boot.o
 
 ifeq ($(CONFIG_ARCH_RISCV32)$(CONFIG_DRIVER_PSRAM),yy)
 apps-dram-y += synthapp
+
+synthapp_multilib := -march=rv32imac -mabi=ilp32
+synthapp-image-libs = $(foreach lib,libc.a libnosys.a,$(shell $(CC) $(synthapp_multilib) -print-file-name=$(lib)))
 endif
 
 # Only the PSRAM application uses the C++ object.
 ifeq ($(notdir $(firstword $(MAKEFILE_LIST))):$(app),Makefile.app:synthapp)
 .DEFAULT_GOAL := all
-synthapp-y += SynthApp.o
+synthapp-y += SynthApp.o newlib.o
+# Compile this adapter against the newlib ABI headers, including stddef.h.
+$(out)/newlib.o: private KBUILD_CPPFLAGS :=
+CFLAGS_newlib.o += -isystem $(shell $(CC) -print-file-name=include) \
+	-isystem $(shell $(CC) -print-sysroot)/include
 synth_dir := $(srctree)/SynthApp
 
 CFLAGS_main.o += -I$(synth_dir)
