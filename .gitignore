@@ -23,4 +23,5 @@
 /tools/bin2array
 /tools/bin2asm
 /tools/mkbacktrace
+/toolchains/
 boards/*/load_c906/c906_firmware/build/
