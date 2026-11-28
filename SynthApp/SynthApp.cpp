@@ -28,11 +28,11 @@ namespace {
 	uint64_t blockTimes[kMaxBlocks];
 
 	using Timestamp = uint64_t;
-	#if __STDC_HOSTED__
+#if __STDC_HOSTED__
 	constexpr const char* kUnit = "ns";
-	#else
+#else
 	constexpr const char* kUnit = "us";
-	#endif
+#endif
 
 	bool readTime(Timestamp& value)
 	{
@@ -75,12 +75,32 @@ namespace {
 		}
 	}
 
+#if !__STDC_HOSTED__
+	// SyterKit's formatter supports integer conversions only.
+	void print_decimal(const char* label, double value)
+	{
+		constexpr uint64_t scale = 1000000;
+		if (!(value > -1.0e12 && value < 1.0e12)) {
+			printf("%s0x%016llx", label,
+				__builtin_bit_cast(unsigned long long, value));
+			return;
+		}
+
+		const bool negative = value < 0.0;
+		const auto scaled = static_cast<unsigned long long>(
+			(negative ? -value : value) * scale + 0.5);
+		printf("%s%s%llu.%06llu", label, negative ? "-" : "",
+			scaled / scale, scaled % scale);
+	}
+#endif
+
+	float params[NLModeling3Fast::NumParams];
+	NLModeling3Fast::NLModelParams modelParams;
+	NLModeling3Fast::NLModelProcess model;
 	bool runCase(int blockSize, float drive, float tune)
 	{
-		float params[NLModeling3Fast::NumParams];
-		NLModeling3Fast::NLModelParams modelParams;
-		NLModeling3Fast::NLModelProcess model;
 		NDspTheTubeParamsModeling::UpdateParams(params, drive, tune);
+		model.Init();
 		modelParams.VecToParams(params);
 
 		uint32_t rng = 0x12345678u;
@@ -128,6 +148,7 @@ namespace {
 		const double median = (static_cast<double>(blockTimes[(count - 1) / 2]) +
 			static_cast<double>(blockTimes[count / 2])) * 0.5;
 		const double perSample = static_cast<double>(total) / kMeasuredSamples;
+#if __STDC_HOSTED__
 		printf("drive=%.2f tune=%.2f block=%d samples=%d unit=%s\n",
 			static_cast<double>(drive), static_cast<double>(tune),
 			blockSize, kMeasuredSamples, kUnit);
@@ -138,6 +159,22 @@ namespace {
 			static_cast<unsigned long long>(blockTimes[count - 1]));
 		printf("  mean=%.9g mean_square=%.9g weighted_checksum=%.12g\n",
 			sum / kMeasuredSamples, sumSquares / kMeasuredSamples, checksum);
+#else
+		print_decimal("drive=", drive);
+		print_decimal(" tune=", tune);
+		printf(" block=%d samples=%d unit=%s\n", blockSize, kMeasuredSamples, kUnit);
+		printf("  total=%llu", static_cast<unsigned long long>(total));
+		print_decimal(" per_sample=", perSample);
+		printf(" block_min=%llu", static_cast<unsigned long long>(blockTimes[0]));
+		print_decimal(" median=", median);
+		printf(" p95=%llu max=%llu\n",
+			static_cast<unsigned long long>(blockTimes[p95]),
+			static_cast<unsigned long long>(blockTimes[count - 1]));
+		print_decimal("  mean=", sum / kMeasuredSamples);
+		print_decimal(" mean_square=", sumSquares / kMeasuredSamples);
+		print_decimal(" weighted_checksum=", checksum);
+		printf("\n");
+#endif
 		return true;
 	}
 

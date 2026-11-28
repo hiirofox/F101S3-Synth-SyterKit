@@ -15,7 +15,7 @@
 #include <drivers/clk/clk.h>
 #include <drivers/clk/sun252iw2/reg.h>
 
-#define SUNXI_C907_CLK (600)
+#define SUNXI_C907_CLK (1200)
 
 #define PLL_CPU_UPDATE_OFFSET	   (26)
 #define PLL_CPU_LOCK_OFFSET	   (28)

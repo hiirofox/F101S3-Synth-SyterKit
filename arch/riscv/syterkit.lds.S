@@ -31,7 +31,9 @@ SECTIONS
 	.text : ALIGN(4) {
 		PROVIDE(__image_start = .);
 		PROVIDE(__spl_start = .);
+#ifndef CONFIG_APP_DRAM
 		KEEP(*(.boot0_head))
+#endif
 		KEEP(*(.text.entry))
 		*(.text .text.*)
 		PROVIDE(__ddr_bin_start = .);
@@ -71,6 +73,10 @@ SECTIONS
 		. = ALIGN(16);
 		*(.vt_early)
 	} > ram :data
+
+#ifdef CONFIG_APP_DRAM
+	/DISCARD/ : { *(.boot0_head) }
+#endif
 
 	. = ALIGN(4);
 	_end = .;

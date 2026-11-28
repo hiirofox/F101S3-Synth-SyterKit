@@ -1,9 +1,19 @@
-export CROSS_COMPILE="$PWD/toolchains/Xuantie-900-gcc-elf-newlib-x86_64-V3.2.0/bin/riscv64-unknown-elf-"
-#${CROSS_COMPILE}gcc --version
-make O=out CROSS_COMPILE="$CROSS_COMPILE" yuzukineko_rv32_sram_defconfig
+#!/usr/bin/env bash
+set -euo pipefail
 
-rm -rf "$PWD/out/build/yuzukineko/app_sram/spinor-boot"
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
+export CROSS_COMPILE="${CROSS_COMPILE:-$PWD/toolchains/Xuantie-900-gcc-elf-newlib-x86_64-V3.2.0/bin/riscv64-unknown-elf-}"
+jobs=${JOBS:-$(nproc)}
 
-make O=out CROSS_COMPILE="$CROSS_COMPILE" -j$(nproc) spinor-boot
+make O=out yuzukineko_rv32_sram_defconfig
+make O=out -j"$jobs" flash-boot
 
-find out -name "spinor-boot*.bin" -o -name "spinor-boot*.elf"
+app_out=out/synthapp-psram
+make O="$app_out" yuzukineko_rv32_synthapp_defconfig
+make O="$app_out" -j"$jobs" synthapp
+
+payload="$app_out/build/yuzukineko/app_dram/synthapp/synthapp_dram"
+python3 SynthApp/pack_fard.py \
+    --spl out/build/yuzukineko/app_sram/flash-boot/flash-boot_spi.bin \
+    --elf "$payload.elf" --payload "$payload.bin" \
+    --fard out/SynthApp.fard.bin --flash out/yuzukineko-synthapp-flash.bin

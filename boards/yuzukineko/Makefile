@@ -22,19 +22,18 @@ apps-dram-$(CONFIG_DRIVER_DISPLAY) += disp_test
 
 obj-$(CONFIG_ARCH_BOOT) += arch_boot/arch_boot.o
 
-# Compile the synthesizer with its own Clang toolchain for this app only.
-ifeq ($(notdir $(firstword $(MAKEFILE_LIST))):$(app),Makefile.app:spinor-boot)
+ifeq ($(CONFIG_ARCH_RISCV32)$(CONFIG_DRIVER_PSRAM),yy)
+apps-dram-y += synthapp
+endif
+
+# Only the PSRAM application uses the C++ object.
+ifeq ($(notdir $(firstword $(MAKEFILE_LIST))):$(app),Makefile.app:synthapp)
 .DEFAULT_GOAL := all
-
-spinor-boot-y += SynthApp.o
-
+synthapp-y += SynthApp.o
 synth_dir := $(srctree)/SynthApp
-synth_inputs := $(synth_dir)/Makefile $(wildcard $(synth_dir)/*.cpp $(synth_dir)/*.h)
 
 CFLAGS_main.o += -I$(synth_dir)
 
-$(out)/SynthApp.o: $(synth_inputs)
-	+$(MAKE) -C "$(synth_dir)" SynthApp.o
-	@mkdir -p "$(dir $@)"
-	@cp "$(synth_dir)/SynthApp.o" "$@"
+$(out)/SynthApp.o: $(synth_dir)/Makefile $(wildcard $(synth_dir)/*.cpp $(synth_dir)/*.h)
+	+$(MAKE) -C "$(synth_dir)" SYNTH_OBJ="$@" all
 endif

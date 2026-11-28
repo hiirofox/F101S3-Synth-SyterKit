@@ -18,13 +18,18 @@ SYNTH_CXXFLAGS := -std=gnu++2a -ffreestanding -fno-exceptions -O3 \
 	-fvectorize -fslp-vectorize
 
 .PHONY: all clean
-all: SynthApp.o
+SYNTH_SOURCE := $(abspath SynthApp.cpp)
+SYNTH_OBJ ?= SynthApp.o
+SYNTH_DEP := $(SYNTH_OBJ:.o=.d)
 
-SynthApp.o: SynthApp.cpp Makefile
+all: $(SYNTH_OBJ)
+
+$(SYNTH_OBJ): $(SYNTH_SOURCE) Makefile
+	@mkdir -p "$(dir $@)"
 	"$(CXX)" $(TARGET_FLAGS) $(HEADER_FLAGS) $(CPPFLAGS) $(SYNTH_CXXFLAGS) \
 		$(CXXFLAGS) -MMD -MP -c "$<" -o "$@"
 
 clean:
-	$(RM) SynthApp.o SynthApp.d
+	$(RM) "$(SYNTH_OBJ)" "$(SYNTH_DEP)"
 
--include SynthApp.d
+-include $(SYNTH_DEP)
