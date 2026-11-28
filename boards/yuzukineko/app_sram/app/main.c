@@ -112,7 +112,7 @@ int main(void)
 		(uint32_t)(((uint64_t)nor_read_done * 1000U) / ((uint64_t)delta * 1024U)));
 	dump_hex(SUNXI_PSRAM_BASE, 0x40);
 
-	pr_info("hello! this is the actual app entry point!\n");
+	pr_info("hello! this is the actual app entry point!(app_sram/app)\n");
 
 	syterkit_shell_attach(NULL);
 

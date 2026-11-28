@@ -38,6 +38,9 @@
 #include <dt-compatible/spif-nor-dt.h>
 #include <lib/fdt/libfdt.h>
 
+#include "SynthApp.h"
+
+
 /* PSRAM is the load target for every payload below. */
 #define F101_RAM_BASE SUNXI_PSRAM_BASE
 #define F101_RAM_SIZE 0x01000000U
@@ -252,6 +255,10 @@ int main(void)
 
 fallback:
 	pr_warn("SPI NOR boot failed; load images and run 'boot'\n");
+
+	pr_info("hello! this is the actual app entry point!(app_sram/spinor-boot)\n");
+	SynthApp();
+	
 	syterkit_shell_attach(commands);
 
 	return cmd_boot(0, NULL);
