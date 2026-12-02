@@ -45,6 +45,7 @@ int RunSynth(void)
 		{
 			double usage = (double)timeProc / timeCycle;
 			MyPrintf("CPU usage:%f%%\n", usage * 100.);
+			if (IsTtyCancel())break;
 		}
 	}
 	wo.Close();
@@ -52,7 +53,6 @@ int RunSynth(void)
 }
 
 char cmd[256];
-
 int SynthApp(void)//tty
 {
 	for (;;)

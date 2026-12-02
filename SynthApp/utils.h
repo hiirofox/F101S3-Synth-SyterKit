@@ -1,5 +1,8 @@
 #pragma once
 
+#include <stdint.h>
+#include <stdarg.h>
+
 extern "C" uint64_t time_us(void);
 extern "C" int uart_putchar(int c);
 static int MyPrintf(const char* fmt, ...)
@@ -17,6 +20,8 @@ static int MyPrintf(const char* fmt, ...)
 	return len;
 }
 
+extern "C" int tstc(void);
+extern "C" int uart_getchar(void);
 extern "C" char get_uart_input(void);
 inline int MyGets(char* str, int len)
 {
@@ -47,23 +52,26 @@ inline int MyGets(char* str, int len)
 				uart_putchar(' ');
 				uart_putchar('\b');
 			}
-		} else if (c >= ' ' && c <= '~') {
+		}
+		else if (c >= ' ' && c <= '~') {
 			if (used == len - 1) {
 				overflow = true;
 				uart_putchar('\a');
-			} else {
+			}
+			else {
 				str[used++] = static_cast<char>(c);
 				uart_putchar(c);
 			}
 		}
 	}
 }
-
-#include <stdint.h>
+inline bool IsTtyCancel()
+{
+	return tstc() && uart_getchar() == 0x03; // Ctrl+C
+}
 
 extern "C" void udelay(uint32_t us);
 extern "C" void flush_dcache_all(void);
-
 [[noreturn]] void RebootToFel()
 {
 	asm volatile("csrci mstatus, 8\n\t"
