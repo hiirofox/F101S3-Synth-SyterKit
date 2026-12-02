@@ -5,23 +5,8 @@
 
 #include "SynthApp.h"
 #include "WaveOut.h"
+#include "utils.h"
 
-extern "C" uint64_t time_us(void);
-extern "C" int uart_putchar(int c);
-static int MyPrintf(const char* fmt, ...)
-{
-	char buffer[256];
-	va_list args;
-	va_start(args, fmt);
-	const int len = vsnprintf(buffer, sizeof(buffer), fmt, args);
-	va_end(args);
-	if (len < 0) return len;
-	const int capacity = static_cast<int>(sizeof(buffer)) - 1;
-	const int count = len < capacity ? len : capacity;
-	for (int i = 0; i < count; ++i)
-		uart_putchar(static_cast<unsigned char>(buffer[i]));
-	return len;
-}
 
 constexpr static int NumSamples = 512;
 constexpr static float SampleRate = 44100.;
@@ -34,10 +19,9 @@ WaveOut wo;
 
 float t = 0.;
 
-
 uint64_t timeProc = 0, timeCycle = 0;
 
-int SynthApp(void)
+int RunSynth(void)
 {
 	wo.Init(SampleRate, NumSamples, 2);
 	for (int cycle = 0; wo.IsOpen(); ++cycle) {
@@ -65,4 +49,27 @@ int SynthApp(void)
 	}
 	wo.Close();
 	return -1;
+}
+
+char cmd[256];
+
+int SynthApp(void)//tty
+{
+	for (;;)
+	{
+		MyPrintf("> ");
+		int len = MyGets(cmd, 256);
+		if (strcmp(cmd, "runsyn") == 0)
+		{
+			RunSynth();
+		}
+		else if (strcmp(cmd, "rb2fel") == 0)
+		{
+			RebootToFel();
+		}
+		else
+		{
+			MyPrintf("Unknown command: %s\n", cmd);
+		}
+	}
 }
