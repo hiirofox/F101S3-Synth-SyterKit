@@ -9,9 +9,11 @@
  *
  *	0x000000  SPL, reserved through 0x00ffff
  *	0x010000  compact standalone application (header page, then the image)
- *	0x020000  SPI NOR training parameters with the default settings
- *	0x030000  system program: UF2 downloader (header page, then the image)
+ *	0x050000  system program: UF2 downloader (header page, then the image)
  *	0x200000  legacy application (header page, image, and optional "extra")
+ *	0xff0000  SPI NOR training parameters (last 64 KiB)
+ *
+ * Older UF2 images at 0x030000 are accepted if the compact image ends before them.
  *
  * The application is started, unless the key on PD5 is held (to ground) when the board starts
  * or the flash holds no valid application: then the system program is started, which shows
@@ -43,20 +45,24 @@
 #include <dt-compatible/spif-nor-dt.h>
 
 #define NOR_COMPACT_APP_OFFSET 0x00010000U
-#define NOR_COMPACT_APP_END    0x00020000U
+#define NOR_COMPACT_APP_END    0x00050000U
 
-#define NOR_SYS_HEADER_OFFSET 0x00030000U
-#define NOR_SYS_MAX_SIZE      0x001CF000U
+#define NOR_SYS_HEADER_OFFSET 0x00050000U
+#define NOR_OLD_SYS_HEADER_OFFSET 0x00030000U
 #define NOR_APP_HEADER_OFFSET 0x00200000U
 #define NOR_APP_MAX_SIZE      0x009F0000U
 #define NOR_HEADER_SIZE	      0x00001000U
 #define NOR_EXTRA_MAX_SIZE    0x00200000U
 #define NOR_COMPACT_APP_MAX_SIZE (NOR_COMPACT_APP_END - NOR_COMPACT_APP_OFFSET - NOR_HEADER_SIZE)
+#define NOR_SYS_MAX_SIZE(offset) (NOR_APP_HEADER_OFFSET - (offset) - NOR_HEADER_SIZE)
 
+#if NOR_COMPACT_APP_END > NOR_SYS_HEADER_OFFSET
+#error "compact application slot overlaps the UF2 system slot"
+#endif
 #if defined(CONFIG_DRIVER_MTD_SPIF_NOR_SAVE_PARAMS) && \
-    CONFIG_DRIVER_MTD_SPIF_NOR_PARAMS_OFFSET >= NOR_COMPACT_APP_OFFSET && \
-    CONFIG_DRIVER_MTD_SPIF_NOR_PARAMS_OFFSET < NOR_COMPACT_APP_END
-#error "SPI NOR training parameters overlap the compact application slot"
+    (CONFIG_DRIVER_MTD_SPIF_NOR_PARAMS_OFFSET % 0x10000U != 0U || \
+     CONFIG_DRIVER_MTD_SPIF_NOR_PARAMS_OFFSET < NOR_APP_HEADER_OFFSET + NOR_HEADER_SIZE + NOR_APP_MAX_SIZE)
+#error "SPI NOR training parameters must occupy an aligned sector after the application slots"
 #endif
 
 #define BOOT_MAGIC   0x44524146U /* "FARD" */
@@ -120,6 +126,9 @@ static int nor_up(sunxi_spif_t *spif, spif_nor_t *nor)
 		pr_err("SPIF: controller init failed\n");
 		return -1;
 	}
+#ifdef CONFIG_DRIVER_MTD_SPIF_NOR_SAVE_PARAMS
+	nor->params_offset = CONFIG_DRIVER_MTD_SPIF_NOR_PARAMS_OFFSET;
+#endif
 	if (spif_nor_detect(nor) != 0) {
 		pr_err("SPI NOR: no supported flash detected\n");
 		return -1;
@@ -174,7 +183,7 @@ int main(void)
 	spif_nor_t nor = { 0 };
 	struct boot_header hdr = { 0 };
 	struct extra_header ex;
-	bool app_ok, key;
+	bool app_ok, key, old_system_available;
 	uint32_t offset;
 
 	/* the console is the stdout-path of the board devicetree */
@@ -194,6 +203,8 @@ int main(void)
 	offset = NOR_COMPACT_APP_OFFSET;
 	app_ok = spif_nor_read(&nor, (uint8_t *)&hdr, offset, sizeof(hdr)) == sizeof(hdr) &&
 		 header_ok(&hdr, NOR_COMPACT_APP_MAX_SIZE) && hdr.extra_load == 0U;
+	old_system_available = !app_ok ||
+		hdr.size <= NOR_OLD_SYS_HEADER_OFFSET - NOR_COMPACT_APP_OFFSET - NOR_HEADER_SIZE;
 	if (!app_ok) {
 		offset = NOR_APP_HEADER_OFFSET;
 		app_ok = spif_nor_read(&nor, (uint8_t *)&hdr, offset, sizeof(hdr)) == sizeof(hdr) &&
@@ -201,12 +212,18 @@ int main(void)
 	}
 	if (key || !app_ok) {
 		pr_info("boot: %s, starting the system program\n", key ? "key held" : "no valid application");
-		if (spif_nor_read(&nor, (uint8_t *)&hdr, NOR_SYS_HEADER_OFFSET, sizeof(hdr)) != sizeof(hdr) ||
-		    !header_ok(&hdr, NOR_SYS_MAX_SIZE)) {
+		offset = NOR_SYS_HEADER_OFFSET;
+		bool system_ok = spif_nor_read(&nor, (uint8_t *)&hdr, offset, sizeof(hdr)) == sizeof(hdr) &&
+				 header_ok(&hdr, NOR_SYS_MAX_SIZE(offset));
+		if (!system_ok && old_system_available) {
+			offset = NOR_OLD_SYS_HEADER_OFFSET;
+			system_ok = spif_nor_read(&nor, (uint8_t *)&hdr, offset, sizeof(hdr)) == sizeof(hdr) &&
+				    header_ok(&hdr, NOR_SYS_MAX_SIZE(offset));
+		}
+		if (!system_ok) {
 			pr_err("flash: no valid system program (magic 0x%08x)\n", hdr.magic);
 			return -1;
 		}
-		offset = NOR_SYS_HEADER_OFFSET;
 	}
 
 	if (nor_read(&nor, "image", offset + NOR_HEADER_SIZE, hdr.load, hdr.size))

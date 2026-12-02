@@ -22,10 +22,11 @@ config DRIVER_MTD_SPIF_NOR_SAVE_PARAMS
 config DRIVER_MTD_SPIF_NOR_PARAMS_OFFSET
 	hex "Flash offset of the parameter area (64 KiB aligned)"
 	depends on DRIVER_MTD_SPIF_NOR_SAVE_PARAMS
+	default 0xff0000 if BOARD_YUZUKINEKO
 	default 0x20000
 	help
-	  Used by the applications that keep the sampling point (xip-boot). 128 KiB leaves room for the
-	  boot code in front of it.
+	  Used by applications that keep the sampling point. Yuzuki Neko reserves the last
+	  64 KiB sector of its 16 MiB flash. The generic default leaves 128 KiB for boot code.
 
 config DRIVER_MTD_SPIF_NOR_XIP_OFFSET
 	hex "Flash offset of the image run in place (xip-boot)"

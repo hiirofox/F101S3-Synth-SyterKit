@@ -7,7 +7,7 @@ import struct
 
 # Compact application slot from boards/yuzukineko/app_sram/flash-boot/main.c.
 HEADER_OFFSET = 0x00010000
-APP_SLOT_END = 0x00020000  # Keep the NOR training parameter sector free.
+APP_SLOT_END = 0x00050000  # Exclusive end, where the UF2 system slot starts.
 HEADER_SIZE = 0x1000
 APP_MAX_SIZE = APP_SLOT_END - HEADER_OFFSET - HEADER_SIZE
 SPL_MAX_SIZE = HEADER_OFFSET

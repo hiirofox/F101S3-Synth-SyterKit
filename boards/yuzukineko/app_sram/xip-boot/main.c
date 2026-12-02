@@ -36,9 +36,9 @@
 #define XIP_FLASH_OFFSET CONFIG_DRIVER_MTD_SPIF_NOR_XIP_OFFSET
 #endif
 /*
- * Flash layout: 0..128 KiB the boot stub, 128..192 KiB (PARAMS_OFFSET, 64 KiB aligned) the parameter
- * area where the result of the sampling training is kept, the image from XIP_FLASH_OFFSET. A start with
- * saved parameters skips the training, the first start (or a changed flash) trains and saves.
+ * Flash layout: the boot stub starts at 0, the image at XIP_FLASH_OFFSET, and the
+ * 64 KiB parameter sector at PARAMS_OFFSET (0xff0000 on Yuzuki Neko by default).
+ * A start with saved parameters skips training; a cache miss trains and saves.
  */
 #ifndef PARAMS_OFFSET
 #ifdef CONFIG_DRIVER_MTD_SPIF_NOR_SAVE_PARAMS
