@@ -61,7 +61,11 @@ extern "C" {
     void driver_mmu_map(mmap_paddr_t paddr, mmap_vaddr_t vaddr, size_t len);
     void driver_mmu_unmap(mmap_paddr_t paddr, mmap_vaddr_t vaddr, size_t len);
     mmap_dma_id_t driver_dma_start(mmap_paddr_t src, mmap_paddr_t dst, size_t len);
-    void driver_dma_kill(mmap_dma_id_t id);
+    /* With the driver lock held, stop the request without a dma_done callback.
+     * Return verified bytes from the request's start, through a destination
+     * page boundary or the end of a fully finished request; 0 means no prefix.
+     * The destination is no longer owned by DMA on return. */
+    size_t driver_dma_kill(mmap_dma_id_t id);
     mmap_extent_t driver_offset2paddr(size_t offset);
 
     int aw_f101_prepare(const aw_f101_config_t* cfg, FIL* file, sdmmc_pdata_t* card);

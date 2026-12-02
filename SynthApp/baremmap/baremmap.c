@@ -14,13 +14,22 @@ typedef struct {
     int valid;
 } job_t;
 typedef struct {
+    size_t page;
+    int ready;
+} page_frame_t;
+typedef struct {
     baremmap_config_t cfg;
     mmap_paddr_t physical;
     size_t slots, window_bytes, source_start, data_len, pages;
     int mounted, failed;
     uint64_t clock;
-    slot_t slot[BAREMMAP_MAX_SLOTS];
+    union {
+        slot_t slot[BAREMMAP_MAX_SLOTS];
+        page_frame_t frame[BAREMMAP_MAX_SLOTS];
+    };
     job_t urgent, background;
+    size_t frame_count, next_frame, stream_next, issued_end;
+    unsigned stream_confidence;
     baremmap_stats_t stats;
 } core_t;
 static core_t core;
@@ -91,6 +100,26 @@ static void submit(job_t *j) {
     j->segment = min_size(e.contiguous_len, j->total - j->copied);
     j->id = driver_dma_start(e.paddr, physical_page(j->slot, j->first) + j->copied, j->segment);
 }
+static size_t finished_pages(const job_t *job) {
+    return job->copied == job->total ? job->count : job->copied / MMAP_PAGE_SIZE;
+}
+static void advance_job(job_t *job, size_t bytes) {
+    job->copied += bytes;
+    job->id = 0;
+    if (job->copied == job->total) job->valid = 0;
+}
+static void publish_window(job_t *job) {
+    size_t complete = finished_pages(job);
+    size_t added = complete - job->published;
+    if (!added) return;
+    size_t first = job->first + job->published;
+    driver_mmu_map(physical_page(job->slot, first), virtual_page(job->slot, first),
+                   added * MMAP_PAGE_SIZE);
+    core.slot[job->slot].ready |= bit_range(first, added);
+    if (job == &core.urgent) core.stats.demand_pages += added;
+    else core.stats.prefetch_pages += added;
+    job->published = complete;
+}
 static void dispatch(void) {
     job_t *j = &core.background;
     size_t next = SIZE_MAX;
@@ -114,6 +143,220 @@ static void dispatch(void) {
         submit(j);
     }
 }
+
+/* The adaptive cache allocates physical frames per page. A voice touching only
+ * a few pages no longer occupies an entire read-ahead window. The ring keeps
+ * consecutive allocations contiguous so sequential reads can still use DMA runs. */
+static size_t resident_frame(size_t page) {
+    if (page >= core.issued_end)
+        return SIZE_MAX;
+    for (size_t frame = 0; frame < core.frame_count; ++frame) {
+        if (core.frame[frame].page == page && core.frame[frame].ready)
+            return frame;
+    }
+    return SIZE_MAX;
+}
+
+static mmap_vaddr_t adaptive_virtual(size_t page) {
+    return core.cfg.virtual_base + page * MMAP_PAGE_SIZE;
+}
+
+static mmap_paddr_t adaptive_physical(size_t frame) {
+    return core.physical + frame * MMAP_PAGE_SIZE;
+}
+
+static void adaptive_submit(job_t *job, size_t bytes) {
+    size_t offset = core.source_start + job->first * MMAP_PAGE_SIZE + job->copied;
+    mmap_extent_t extent = driver_offset2paddr(offset);
+    job->segment = min_size(extent.contiguous_len, bytes);
+    job->id = driver_dma_start(extent.paddr, adaptive_physical(job->slot) + job->copied, job->segment);
+}
+
+static void adaptive_publish(job_t *job) {
+    size_t complete = finished_pages(job);
+    size_t first = job->published;
+    if (first == complete) return;
+    size_t added = complete - first;
+    driver_mmu_map(adaptive_physical(job->slot + first), adaptive_virtual(job->first + first),
+                   added * MMAP_PAGE_SIZE);
+    for (size_t i = first; i < complete; ++i)
+        core.frame[job->slot + i].ready = 1;
+    if (job == &core.urgent && first == 0) {
+        ++core.stats.demand_pages;
+        --added;
+    }
+    core.stats.prefetch_pages += added;
+    job->published = complete;
+}
+
+static void adaptive_dispatch(void) {
+    job_t *urgent = &core.urgent;
+    job_t *tail = &core.background;
+    if (core.failed || urgent->id || tail->id) return;
+    if (urgent->valid) {
+        adaptive_submit(urgent, urgent->total - urgent->copied);
+        return;
+    }
+    if (!tail->valid) return;
+
+    /* A demanded page may already be mapped out of order inside this tail. */
+    size_t page = tail->copied / MMAP_PAGE_SIZE;
+    while (page < tail->count && core.frame[tail->slot + page].ready)
+        ++page;
+    if (page > tail->published) {
+        tail->published = page;
+        tail->copied = page == tail->count ? tail->total : page * MMAP_PAGE_SIZE;
+    }
+    if (tail->copied == tail->total) {
+        tail->valid = 0;
+        return;
+    }
+    size_t end = page + 1;
+    while (end < tail->count && !core.frame[tail->slot + end].ready)
+        ++end;
+    size_t limit = end == tail->count ? tail->total : end * MMAP_PAGE_SIZE;
+    adaptive_submit(tail, limit - tail->copied);
+}
+
+static size_t adaptive_read_pages(size_t page) {
+    if (page != core.stream_next)
+        core.stream_confidence = 0;
+    else if (core.stream_confidence < 2)
+        ++core.stream_confidence;
+
+    size_t limit = 1;
+    if (core.stream_confidence >= 2)
+        limit = core.cfg.window_pages;
+    else if (page && resident_frame(page - 1) != SIZE_MAX)
+        limit = min_size(core.cfg.window_pages, 2);
+    limit = min_size(limit, core.pages - page);
+    size_t count = 1;
+    while (count < limit && resident_frame(page + count) == SIZE_MAX)
+        ++count;
+    core.stream_next = page + count;
+    return count;
+}
+
+static size_t adaptive_reserve(size_t page, size_t count) {
+    job_t *tail = &core.background;
+    size_t frame = core.next_frame;
+    if (count > core.frame_count - frame)
+        frame = 0;
+    /* With an existing tail, new allocations are single-page demand jobs.
+     * Keep the uncompleted reservation available for resume. */
+    if (tail->valid && frame >= tail->slot && frame - tail->slot < tail->count) {
+        frame = tail->slot + tail->count;
+        if (frame == core.frame_count) frame = 0;
+    }
+    for (size_t i = 0; i < count;) {
+        const page_frame_t *entry = &core.frame[frame + i];
+        size_t run = 1;
+        if (entry->ready) {
+            while (i + run < count && entry[run].ready && entry[run].page == entry->page + run)
+                ++run;
+            driver_mmu_unmap(adaptive_physical(frame + i), adaptive_virtual(entry->page),
+                             run * MMAP_PAGE_SIZE);
+            core.stats.evicted_pages += run;
+        }
+        i += run;
+    }
+    for (size_t i = 0; i < count; ++i)
+        core.frame[frame + i] = (page_frame_t){page + i, 0};
+    core.next_frame = frame + count == core.frame_count ? 0 : frame + count;
+    if (page + count > core.issued_end)
+        core.issued_end = page + count;
+    return frame;
+}
+
+static job_t adaptive_job(size_t frame, size_t page, size_t count) {
+    return (job_t){
+        .slot = frame,
+        .first = page,
+        .count = count,
+        .total = min_size(count * MMAP_PAGE_SIZE, core.data_len - page * MMAP_PAGE_SIZE),
+        .valid = 1
+    };
+}
+
+static void adaptive_wait(size_t frame) {
+    while (!core.frame[frame].ready && !core.failed) {
+        driver_unlock();
+        driver_lock();
+    }
+}
+
+static void adaptive_fault(size_t page) {
+    job_t *urgent = &core.urgent;
+    job_t *tail = &core.background;
+    if (resident_frame(page) != SIZE_MAX) return;
+
+    int in_tail = tail->valid && page >= tail->first && page - tail->first < tail->count;
+    if (in_tail && tail->id && page - tail->first == tail->copied / MMAP_PAGE_SIZE &&
+        tail->segment <= 2 * MMAP_PAGE_SIZE &&
+        (tail->copied + tail->segment == tail->total ||
+         tail->copied % MMAP_PAGE_SIZE + tail->segment >= MMAP_PAGE_SIZE)) {
+        ++core.stats.prefetch_waits;
+        adaptive_wait(tail->slot + page - tail->first);
+        return;
+    }
+    if (tail->id) {
+        advance_job(tail, driver_dma_kill(tail->id));
+        adaptive_publish(tail);
+        if (resident_frame(page) != SIZE_MAX) {
+            adaptive_dispatch();
+            return;
+        }
+    }
+    if (in_tail && tail->valid) {
+        size_t local = page - tail->first;
+        *urgent = adaptive_job(tail->slot + local, page, 1);
+        if (local == tail->copied / MMAP_PAGE_SIZE)
+            urgent->copied = tail->copied % MMAP_PAGE_SIZE;
+    } else {
+        size_t count = 1;
+        if (tail->valid) {
+            core.stream_next = page + 1;
+            core.stream_confidence = 0;
+        } else {
+            count = adaptive_read_pages(page);
+        }
+        size_t frame = adaptive_reserve(page, count);
+        /* A local pair can share one hardware transaction. Longer speculative
+         * runs keep their own preemptible tail, behind the first demand page. */
+        size_t foreground = 1;
+        if (count == 2 && core.pages - page > 1 &&
+            core.data_len - page * MMAP_PAGE_SIZE >= 2 * MMAP_PAGE_SIZE) {
+            size_t offset = core.source_start + page * MMAP_PAGE_SIZE;
+            if (driver_offset2paddr(offset).contiguous_len >= 2 * MMAP_PAGE_SIZE)
+                foreground = 2;
+        }
+        *urgent = adaptive_job(frame, page, foreground);
+        if (count > foreground)
+            *tail = adaptive_job(frame + 1, page + 1, count - 1);
+    }
+    size_t frame = urgent->slot;
+    adaptive_dispatch();
+    adaptive_wait(frame);
+}
+
+static void adaptive_done(mmap_dma_id_t id, mmap_dma_status_t status) {
+    job_t *job;
+    if (core.urgent.valid && core.urgent.id == id) job = &core.urgent;
+    else if (core.background.valid && core.background.id == id) job = &core.background;
+    else return;
+    if (status != MMAP_DMA_OK) {
+        job->id = 0;
+        job->valid = 0;
+        core.failed = 1;
+        ++core.stats.dma_errors;
+        return;
+    }
+
+    advance_job(job, job->segment);
+    adaptive_publish(job);
+    adaptive_dispatch();
+}
+
 int baremmap_init(const baremmap_config_t *cfg) {
     size_t windows;
     if (!cfg || !cfg->virtual_base || cfg->virtual_base % MMAP_PAGE_SIZE || !cfg->virtual_size || cfg->virtual_size - 1 > UINTPTR_MAX - cfg->virtual_base || !cfg->window_pages || cfg->window_pages > 64 || cfg->window_pages > SIZE_MAX / MMAP_PAGE_SIZE || cfg->policy < BAREMMAP_DEMAND || cfg->policy > BAREMMAP_ADAPTIVE) return 0;
@@ -126,10 +369,22 @@ int baremmap_init(const baremmap_config_t *cfg) {
     core.mounted = core.failed = 0;
     core.clock = 0;
     core.urgent = core.background = (job_t){0};
+    core.frame_count = 0;
+    core.next_frame = 0;
+    core.stream_next = SIZE_MAX;
+    core.issued_end = 0;
+    core.stream_confidence = 0;
     core.stats = (baremmap_stats_t){0};
     core.stats.cache_bytes = windows * core.window_bytes;
     core.stats.metadata_bytes = sizeof(core);
-    for (size_t i = 0; i < windows; ++i) core.slot[i] = (slot_t){SIZE_MAX, 0, 0, 0, 64};
+    if (cfg->policy == BAREMMAP_ADAPTIVE && windows <= BAREMMAP_MAX_SLOTS / cfg->window_pages) {
+        core.frame_count = windows * cfg->window_pages;
+        for (size_t i = 0; i < core.frame_count; ++i)
+            core.frame[i].ready = 0;
+    } else {
+        for (size_t i = 0; i < windows; ++i)
+            core.slot[i] = (slot_t){SIZE_MAX, 0, 0, 0, 64};
+    }
     return 1;
 }
 mmap_vaddr_t mmap(size_t offset, size_t len) {
@@ -152,6 +407,11 @@ void page_fault(mmap_vaddr_t vaddr) {
     driver_lock();
     if (core.failed) { driver_unlock(); return; }
     ++core.stats.faults;
+    if (core.frame_count) {
+        adaptive_fault(page);
+        driver_unlock();
+        return;
+    }
     slot = find_or_allocate(tag);
     slot_t *s = &core.slot[slot];
     s->stamp = ++core.clock;
@@ -165,8 +425,8 @@ void page_fault(mmap_vaddr_t vaddr) {
         if (covers(&core.background, slot, local)) ++core.stats.prefetch_waits;
         else {
             if (core.background.valid && core.background.id) {
-                driver_dma_kill(core.background.id);
-                core.background.id = 0;
+                advance_job(&core.background, driver_dma_kill(core.background.id));
+                publish_window(&core.background);
             }
             make_job(&core.urgent, slot, local, 1);
         }
@@ -180,8 +440,12 @@ void page_fault(mmap_vaddr_t vaddr) {
 }
 void dma_done(mmap_dma_id_t id, mmap_dma_status_t status) {
     job_t *j;
-    size_t complete, n;
     driver_lock();
+    if (core.frame_count) {
+        adaptive_done(id, status);
+        driver_unlock();
+        return;
+    }
     if (core.urgent.valid && core.urgent.id == id) j = &core.urgent;
     else if (core.background.valid && core.background.id == id) j = &core.background;
     else { driver_unlock(); return; }
@@ -193,19 +457,8 @@ void dma_done(mmap_dma_id_t id, mmap_dma_status_t status) {
         driver_unlock();
         return;
     }
-    j->copied += j->segment;
-    j->id = 0;
-    complete = j->copied == j->total ? j->count : j->copied / MMAP_PAGE_SIZE;
-    n = complete - j->published;
-    if (n) {
-        size_t first = j->first + j->published;
-        driver_mmu_map(physical_page(j->slot, first), virtual_page(j->slot, first), n * MMAP_PAGE_SIZE);
-        core.slot[j->slot].ready |= bit_range(first, n);
-        if (j == &core.urgent) core.stats.demand_pages += n;
-        else core.stats.prefetch_pages += n;
-        j->published = complete;
-    }
-    if (j->copied == j->total) j->valid = 0;
+    advance_job(j, j->segment);
+    publish_window(j);
     dispatch();
     driver_unlock();
 }

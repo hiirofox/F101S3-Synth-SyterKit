@@ -11,6 +11,7 @@
 #include <log.h>
 #include <string.h>
 #include <timer.h>
+#include <uart.h>
 
 #define MMAP_VIRTUAL_BASE 0x80000000u
 
@@ -20,17 +21,21 @@ enum {
     CACHE_BYTES = 1024u * 1024u,
     WINDOW_PAGES = 8,
     DMA_BYTES = WINDOW_PAGES * BARE_MMAP_PAGE_SIZE,
-    TABLE_PAGES = 64,
+    TABLE_PAGES = 1 + CACHE_BYTES / BARE_MMAP_PAGE_SIZE,
     EXTENT_LIMIT = 2048,
     COPY_BYTES = 16u * 1024u,
     VERIFY_HEAD_BYTES = CACHE_BYTES + 4u * DMA_BYTES,
     VERIFY_PROBES = 32,
     VERIFY_PROBE_BYTES = 1024,
     VERIFY_RANGES = 2 + 2 * VERIFY_PROBES,
-    SEQUENCE_LIMIT = 32u * 1024u * 1024u,
-    VOICES = 8,
+    SEQUENCE_LIMIT = 96u * 1024u * 1024u,
+    MAX_VOICES = 64,
     BURST_BYTES = 512,
-    BURST_BATCHES = 256
+    BURST_BATCHES_32 = 9216,
+    BURST_BATCHES_64 = 4608,
+    BURST_TRACE_ENTRIES = BURST_BATCHES_32 * 32,
+    AUDIO_RATE_HZ = 44100,
+    AUDIO_BATCH_US = ((BURST_BYTES / 2u) * 1000000u + AUDIO_RATE_HZ - 1) / AUDIO_RATE_HZ
 };
 
 static FATFS filesystem;
@@ -52,6 +57,10 @@ static struct {
     size_t file_offset, buffer_offset, bytes;
 } reference_ranges[VERIFY_RANGES];
 static size_t reference_range_count, reference_bytes;
+_Static_assert(BURST_TRACE_ENTRIES >= BURST_BATCHES_64 * MAX_VOICES, "64-voice trace must fit");
+static uint32_t burst_positions[BURST_TRACE_ENTRIES];
+static unsigned char burst_buffer[MAX_VOICES * BURST_BYTES] __attribute__((aligned(64)));
+static uint8_t accessed_pages[VIRTUAL_BYTES / BARE_MMAP_PAGE_SIZE / 8];
 
 extern void aw_f101_trap_entry(void) __attribute__((visibility("hidden")));
 
@@ -186,7 +195,7 @@ void SdcardTest(void)
         printf("PASS testsd: %u SF2 files\n", (unsigned)file_count);
 }
 
-static unsigned file_index(const char *args)
+static unsigned file_index(const char *args, const char **suffix)
 {
     while (*args == ' ')
         ++args;
@@ -195,12 +204,13 @@ static unsigned file_index(const char *args)
         index = 10 * index + (unsigned)(*args++ - '0');
     while (*args == ' ')
         ++args;
-    return *args || index > FILE_LIMIT ? 0 : index;
+    if (suffix)
+        *suffix = args;
+    return (!suffix && *args) || index > FILE_LIMIT ? 0 : index;
 }
 
-static int open_test_file(const char *args, const char *command)
+static int open_test_file(unsigned index, const char *command)
 {
-    unsigned index = file_index(args);
     if (!index) {
         printf("Usage: %s INDEX (testsd lists files)\n", command);
         return 0;
@@ -427,7 +437,7 @@ static int print_stats(const char *phase, baremmap_stats_t before)
 
 void BareMmapTest(const char *args)
 {
-    if (!open_test_file(args, "testmmap"))
+    if (!open_test_file(file_index(args, NULL), "testmmap"))
         return;
     size_t len = f_size(&file);
     if (!sf2_riff_end() || !prepare_file() || !build_reference(len)) {
@@ -465,27 +475,99 @@ void BareMmapTest(const char *args)
 }
 
 typedef struct {
-    uint64_t bytes, time_us, max_us;
+    uint64_t bytes, time_us, max_us, elapsed_us;
+    size_t used_pages;
+    unsigned batches, max_count, late_count;
+    int accounting_error;
     uint32_t signature;
 } measurement_t;
 
-static void record(measurement_t *m, size_t bytes, uint64_t elapsed)
+/* SF2 bench v1. The F101 observer uses an Sv32 RSW bit in this test's
+ * leaf PTEs. Mapping a new residence replaces the entry and clears it.
+ * Observe immediately after each page slice, before another load can evict
+ * it. Hardware ignores RSW; the production mapping API is unchanged. */
+static void mark_residence(measurement_t *m, uintptr_t address)
+{
+    enum { VALID = 1u, READABLE = 2u, BENCH_USED = 1u << 8 };
+    volatile uint32_t *root = (volatile uint32_t *)page_tables;
+    uint32_t branch = root[address >> 22];
+    if (!(branch & VALID) || (branch & (READABLE | 8u))) {
+        m->accounting_error = 1;
+        return;
+    }
+    volatile uint32_t *table = (volatile uint32_t *)((uintptr_t)(branch >> 10) << 12);
+    volatile uint32_t *entry = &table[(address >> 12) & 1023];
+    uint32_t pte = *entry;
+    if ((pte & (VALID | READABLE)) != (VALID | READABLE)) {
+        m->accounting_error = 1;
+        return;
+    }
+    if (!(pte & BENCH_USED)) {
+        *entry = pte | BENCH_USED;
+        ++m->used_pages;
+    }
+}
+
+static void bench_read(measurement_t *m, unsigned char *dst, const unsigned char *src, size_t bytes)
+{
+    while (bytes) {
+        size_t take = min_bytes(bytes, MMAP_PAGE_SIZE - (uintptr_t)src % MMAP_PAGE_SIZE);
+        memcpy(dst, src, take);
+        mark_residence(m, (uintptr_t)src);
+        src += take;
+        dst += take;
+        bytes -= take;
+    }
+}
+
+static void record(measurement_t *m, const unsigned char *buffer, size_t bytes, uint64_t elapsed,
+                   unsigned deadline_us)
 {
     m->bytes += bytes;
     m->time_us += elapsed;
-    if (elapsed > m->max_us)
+    ++m->batches;
+    if (elapsed > m->max_us) {
         m->max_us = elapsed;
-    /* Include reads in an observable result while leaving checksumming untimed. */
-    m->signature = m->signature * 31u + copy_buffer[0] + copy_buffer[bytes / 2] + copy_buffer[bytes - 1];
+        m->max_count = 0;
+    }
+    if (elapsed == m->max_us)
+        ++m->max_count;
+    if (deadline_us && elapsed > deadline_us)
+        ++m->late_count;
+    /* Include the copy in the result without timing the checksum. */
+    m->signature = m->signature * 31u + buffer[0] + buffer[bytes / 2] + buffer[bytes - 1];
 }
 
-static void print_measurement(const char *name, size_t batches, const measurement_t *m)
+static int report_perf(const char *name, const measurement_t *m, size_t unique,
+                       unsigned deadline_us)
 {
+    baremmap_stats_t stats = baremmap_stats();
     uint64_t rate = m->time_us ? (m->bytes * 1000000u / m->time_us) / 1024u : 0;
-    printf("%s: %llu bytes, %u batches, %llu us, %llu KiB/s, max=%llu us, signature=%08x\n",
-           name, (unsigned long long)m->bytes, (unsigned)batches,
-           (unsigned long long)m->time_us, (unsigned long long)rate,
-           (unsigned long long)m->max_us, (unsigned)m->signature);
+    uint64_t tenths = m->time_us * 10 / m->batches;
+    uint64_t published = stats.demand_pages + stats.prefetch_pages;
+    /* The phase starts cold, so each distinct accessed page needs one load.
+     * All additional published pages are excess traffic (prefetch or reload). */
+    uint64_t unused = published >= m->used_pages ? published - m->used_pages : 0;
+    uint64_t useful_rate = m->elapsed_us
+        ? (uint64_t)m->used_pages * MMAP_PAGE_SIZE * 1000000u / m->elapsed_us / 1024u : 0;
+    printf("PERF %s bytes=%llu batches=%u mean_us=%u.%u max_us=%llu max_count=%u bandwidth_KiBps=%llu signature=%08x\n",
+           name, (unsigned long long)m->bytes, m->batches, (unsigned)(tenths / 10),
+           (unsigned)(tenths % 10), (unsigned long long)m->max_us, m->max_count,
+           (unsigned long long)rate, (unsigned)m->signature);
+    if (deadline_us)
+        printf("DEADLINE limit_us=%u late=%u/%u\n", deadline_us, m->late_count, m->batches);
+    printf("BENCH v1 wall_us=%llu used_pages=%u unused_pages=%llu useful_KiBps=%llu\n",
+           (unsigned long long)m->elapsed_us, (unsigned)m->used_pages,
+           (unsigned long long)unused, (unsigned long long)useful_rate);
+    printf("BLOCKS size=%u unique=%u published=%llu extra=%llu faults=%llu demand=%llu prefetch=%llu waits=%llu evicted=%llu dma_errors=%llu\n",
+           (unsigned)MMAP_PAGE_SIZE, (unsigned)unique, (unsigned long long)published,
+           (unsigned long long)(published >= unique ? published - unique : 0),
+           (unsigned long long)stats.faults,
+           (unsigned long long)stats.demand_pages, (unsigned long long)stats.prefetch_pages,
+           (unsigned long long)stats.prefetch_waits, (unsigned long long)stats.evicted_pages,
+           (unsigned long long)stats.dma_errors);
+    return !m->accounting_error && stats.dma_errors == 0 && m->used_pages >= unique &&
+           published >= m->used_pages && m->time_us != 0;
 }
 
 static uint32_t random_step(uint32_t value)
@@ -495,9 +577,127 @@ static uint32_t random_step(uint32_t value)
     return value ^ (value << 5);
 }
 
+static size_t mark_pages(size_t first, size_t last)
+{
+    size_t added = 0;
+    for (size_t page = first; page <= last; ++page) {
+        uint8_t mask = (uint8_t)(1u << (page & 7));
+        if (!(accessed_pages[page / 8] & mask)) {
+            accessed_pages[page / 8] |= mask;
+            ++added;
+        }
+    }
+    return added;
+}
+
+static size_t build_burst_trace(unsigned voices, size_t sample_offset, size_t sample_bytes,
+                                size_t batches)
+{
+    size_t unique = 0;
+    memset(accessed_pages, 0, sizeof(accessed_pages));
+    for (unsigned voice = 0; voice < voices; ++voice) {
+        uint32_t random = 0x8192a5f1u ^ (0x9e3779b9u * (voice + 1u));
+        if (!random)
+            random = 1;
+        size_t position = 0;
+        size_t next_note = 0;
+        for (size_t batch = 0; batch < batches; ++batch) {
+            if (batch % 128 == 0 || batch == next_note || position > sample_bytes - BURST_BYTES) {
+                random = random_step(random);
+                position = 2u * (random % ((sample_bytes - BURST_BYTES) / 2u + 1u));
+                random = random_step(random);
+                next_note = batch + 16u + random % 81u;
+            }
+            burst_positions[batch * voices + voice] = (uint32_t)position;
+            size_t start = sample_offset + position;
+            unique += mark_pages(start / MMAP_PAGE_SIZE, (start + BURST_BYTES - 1) / MMAP_PAGE_SIZE);
+            position += BURST_BYTES;
+        }
+    }
+    return unique;
+}
+
+static int run_sequence(const unsigned char *samples, size_t smpl, size_t sample_bytes)
+{
+    measurement_t seq = {0};
+    size_t sequence_bytes = min_bytes(sample_bytes, SEQUENCE_LIMIT);
+    uint64_t phase_start = time_us();
+    for (size_t off = 0; off < sequence_bytes;) {
+        size_t bytes = min_bytes(sequence_bytes - off, sizeof(copy_buffer));
+        uint64_t start = time_us();
+        bench_read(&seq, copy_buffer, samples + off, bytes);
+        record(&seq, copy_buffer, bytes, time_us() - start, 0);
+        off += bytes;
+    }
+    seq.elapsed_us = time_us() - phase_start;
+    size_t unique = (smpl + sequence_bytes - 1) / MMAP_PAGE_SIZE - smpl / MMAP_PAGE_SIZE + 1;
+    return report_perf("seq", &seq, unique, 0);
+}
+
+static int run_burst(const unsigned char *samples, size_t smpl, size_t sample_bytes,
+                     unsigned voices, unsigned batches)
+{
+    measurement_t burst = {0};
+    printf("TRACE preparing %u voices, %u batches\n", voices, batches);
+    size_t unique = build_burst_trace(voices, smpl, sample_bytes, batches);
+    printf("TRACE ready: %u distinct pages\n", (unsigned)unique);
+    uint64_t phase_start = time_us();
+    for (size_t batch = 0; batch < batches; ++batch) {
+        const uint32_t *offsets = &burst_positions[batch * voices];
+        uint64_t start = time_us();
+        for (unsigned voice = 0; voice < voices; ++voice)
+            bench_read(&burst, burst_buffer + voice * BURST_BYTES, samples + offsets[voice],
+                       BURST_BYTES);
+        uint64_t elapsed = time_us() - start;
+        record(&burst, burst_buffer, voices * BURST_BYTES, elapsed, AUDIO_BATCH_US);
+        if ((batch + 1) % 64 == 0 && tstc() && uart_getchar() == 0x03) {
+            printf("Cancelled after %u batches\n", burst.batches);
+            return 0;
+        }
+    }
+    burst.elapsed_us = time_us() - phase_start;
+    return report_perf(voices == 64 ? "burst64" : "burst32", &burst, unique, AUDIO_BATCH_US);
+}
+
+static unsigned parse_batches(const char *args, unsigned batch_limit)
+{
+    while (*args == ' ')
+        ++args;
+    if (!*args)
+        return batch_limit;
+    unsigned batches = 0;
+    while (*args >= '0' && *args <= '9' && batches <= batch_limit)
+        batches = 10u * batches + (unsigned)(*args++ - '0');
+    while (*args == ' ')
+        ++args;
+    return *args || batches > batch_limit ? 0 : batches;
+}
+
 void BareMmapPerf(const char *args)
 {
-    if (!open_test_file(args, "mmapperf"))
+    const char *mode;
+    unsigned index = file_index(args, &mode);
+    unsigned voices = 32;
+    unsigned batches = BURST_BATCHES_32;
+    if (strcmp(mode, "seq") == 0)
+        voices = 0;
+    else if (*mode) {
+        if (strncmp(mode, "32", 2) == 0)
+            voices = 32;
+        else if (strncmp(mode, "64", 2) == 0)
+            voices = 64;
+        else
+            index = 0;
+        if (index) {
+            unsigned defaults = voices == 64 ? BURST_BATCHES_64 : BURST_BATCHES_32;
+            batches = mode[2] == ' ' || !mode[2] ? parse_batches(mode + 2, defaults) : 0;
+        }
+    }
+    if (!index || !batches) {
+        printf("Usage: mmapperf INDEX [seq|32|64 [BATCHES]] (defaults: 32=9216, 64=4608)\n");
+        return;
+    }
+    if (!open_test_file(index, "mmapperf"))
         return;
     size_t len = f_size(&file), list = 0, list_len = 0, smpl = 0, sample_bytes = 0;
     size_t riff_end = sf2_riff_end();
@@ -518,44 +718,8 @@ void BareMmapPerf(const char *args)
         return;
     const unsigned char *samples = mapped + smpl;
 
-    size_t batches = 0;
-    measurement_t seq = {0};
-    size_t sequence_bytes = min_bytes(sample_bytes, SEQUENCE_LIMIT);
-    for (size_t off = 0; off < sequence_bytes; ++batches) {
-        size_t bytes = min_bytes(sequence_bytes - off, sizeof(copy_buffer));
-        uint64_t start = time_us();
-        memcpy(copy_buffer, samples + off, bytes);
-        record(&seq, bytes, time_us() - start);
-        off += bytes;
-    }
-    print_measurement("sequence (cold start, up to 16 KiB/batch)", batches, &seq);
-    if (!print_stats("sequence counters", (baremmap_stats_t){0}) || !seq.time_us) {
-        printf("FAIL mmapperf sequential reads\n");
-        return;
-    }
-    baremmap_stats_t before_burst = baremmap_stats();
-
-    measurement_t burst = {0};
-    size_t position[VOICES] = {0};
-    uint32_t random = 0x8192a5f1u;
-    for (size_t batch = 0; batch < BURST_BATCHES; ++batch) {
-        for (size_t voice = 0; voice < VOICES; ++voice) {
-            if (batch % 16 == 0 || position[voice] > sample_bytes - BURST_BYTES) {
-                random = random_step(random);
-                position[voice] = 2u * (random % ((sample_bytes - BURST_BYTES) / 2u + 1u));
-            }
-        }
-        uint64_t start = time_us();
-        for (size_t voice = 0; voice < VOICES; ++voice)
-            memcpy(copy_buffer + voice * BURST_BYTES, samples + position[voice], BURST_BYTES);
-        uint64_t elapsed = time_us() - start;
-        record(&burst, VOICES * BURST_BYTES, elapsed);
-        for (size_t voice = 0; voice < VOICES; ++voice)
-            position[voice] += BURST_BYTES;
-    }
-    print_measurement("burst (post-sequence, 8 voices x 512 B/batch)", BURST_BATCHES, &burst);
-    if (print_stats("burst counters", before_burst) && burst.time_us)
-        printf("PASS mmapperf: both workloads finished without driver DMA errors\n");
+    if (voices ? run_burst(samples, smpl, sample_bytes, voices, batches) : run_sequence(samples, smpl, sample_bytes))
+        printf("PASS mmapperf\n");
     else
-        printf("FAIL mmapperf burst reads\n");
+        printf("FAIL mmapperf read or DMA counters\n");
 }

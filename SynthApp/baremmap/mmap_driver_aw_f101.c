@@ -39,6 +39,12 @@ typedef struct {
     uint32_t blocks, events, dma_events;
     uint64_t started;
 } job_t;
+typedef struct {
+    mmap_dma_id_t id;
+    mmap_paddr_t src, dst;
+    size_t len, completed;
+    int cancelling;
+} request_t;
 
 typedef struct {
     uint32_t x[32], status, epc, badvaddr, cause, insn;
@@ -52,6 +58,7 @@ static struct {
     uint8_t table_used[1024];
     uint16_t table_live[1024];
     job_t job;
+    request_t request;
     sdhci_reg_t *reg;
     sunxi_sdhci_desc_t *desc;
     size_t desc_capacity;
@@ -169,7 +176,7 @@ int aw_f101_prepare(const aw_f101_config_t *cfg, FIL *file, sdmmc_pdata_t *card)
     if (!cfg->max_dma_bytes || cfg->max_dma_bytes % PGSZ || cfg->max_dma_bytes > 1024u * 1024u || !cfg->timeout_us) return 0;
     if (!card || !card->hci || !card->online || (uintptr_t)card->hci->mmc_host.reg != SMHC0_BASE || !card->hci->mmc_host.sdhci_desc || card->hci->mmc_host.fatal_err) return 0;
     uintptr_t desc_base = (uintptr_t)card->hci->mmc_host.sdhci_desc;
-    size_t desc_needed = (cfg->max_dma_bytes / SMHC_DES_BUFFER_MAX_LEN + 2) * sizeof(sunxi_sdhci_desc_t);
+    size_t desc_needed = (cfg->max_dma_bytes / PGSZ + 2) * sizeof(sunxi_sdhci_desc_t);
     aw_f101_range_t desc_range = {desc_base, desc_needed};
     if ((desc_base & 63u) || card->hci->dma_des_size < desc_needed || !identity_covers(cfg, desc_range) || intersects(desc_range, cfg->physical_pool) || intersects(desc_range, cfg->page_table_pool)) return 0;
     for (size_t i = 0; i < cfg->identity_count; ++i) {
@@ -201,6 +208,7 @@ size_t aw_f101_extent_count(void) { return d.extent_count; }
 #define DMA_ERROR_BITS (SMHC_IDMAC_FATAL_BUS_ERROR | SMHC_IDMAC_DESTINATION_INVALID | SMHC_IDMAC_CARD_ERROR_SUM | SMHC_IDMAC_ABNORMAL_INTERRUPT_SUM | SMHC_IDMAC_HOST_ABORT_INTERRUPT)
 #define CARD_ERROR_BITS ((uint32_t)MMC_STATUS_MASK)
 #define CMD_FLAGS ((uint32_t)SMHC_CMD_START | SMHC_CMD_RESP_EXPIRE | SMHC_CMD_CHECK_RESPONSE_CRC)
+_Static_assert(PGSZ <= SMHC_DES_BUFFER_MAX_LEN, "one descriptor must hold a full page");
 
 static void io_sync(void) { __asm__ volatile("fence iorw,iorw" ::: "memory"); }
 static int expired(uint64_t start) { return time_us() - start >= d.cfg.timeout_us; }
@@ -267,6 +275,12 @@ static void release_buffers(const job_t *j) {
     invalidate(j->dst, j->direct);
     if (j->len != j->direct) invalidate((uintptr_t)bounce, SECTOR);
 }
+static void copy_bounce(const job_t *j) {
+    if (j->len == j->direct) return;
+    uint8_t *dst = (uint8_t *)(j->dst + j->direct);
+    for (size_t i = 0; i < j->len - j->direct; ++i) dst[i] = bounce[i];
+    clean((uintptr_t)dst, j->len - j->direct);
+}
 static int abort_transfer(void) {
     uint32_t events = d.job.events | d.reg->rint;
     uint32_t ended = d.job.blocks > 1 ? SMHC_RINT_AUTO_COMMAND_DONE : SMHC_RINT_DATA_OVER;
@@ -280,44 +294,26 @@ static int abort_transfer(void) {
     release_buffers(&d.job);
     return 1;
 }
-static int cancel_read(void) {
-    /* Retire an in-flight short read without interrupting the card mid-CMD18.
-     * The core already cancelled this job, so do not publish its data. */
-    uint32_t ended = d.job.blocks > 1 ? SMHC_RINT_AUTO_COMMAND_DONE : SMHC_RINT_DATA_OVER;
-    uint32_t complete = ended | SMHC_RINT_COMMAND_DONE;
-    while (!expired(d.job.started)) {
-        d.job.events |= d.reg->rint;
-        d.job.dma_events |= d.reg->idst;
-        if ((d.job.events & SMHC_RINT_INTERRUPT_ERROR_BIT) || (d.job.dma_events & DMA_ERROR_BITS))
-            break;
-        if ((d.job.events & complete) == complete && (d.job.dma_events & SMHC_IDMAC_RECEIVE_INTERRUPT)) {
-            if (!stop_engine() || !card_ready()) break;
-            release_buffers(&d.job);
-            return 1;
-        }
-    }
-    if (!abort_transfer()) {
-        pr_err("baremmap cancel: blocks=%u rint=%08x idst=%08x status=%08x\n",
-               d.job.blocks, d.job.events, d.job.dma_events, d.reg->status);
-        return 0;
-    }
-    return 1;
-}
+static void start_chunk(void);
 static void finish_transfer(int ok) {
     job_t j = d.job;
     if (ok) {
         if (!stop_engine() || !card_ready()) ok = 0;
         if (ok) {
             release_buffers(&j);
-            if (j.len != j.direct) {
-                uint8_t *dst = (uint8_t *)(j.dst + j.direct);
-                for (size_t i = 0; i < j.len - j.direct; ++i) dst[i] = bounce[i];
-                clean((uintptr_t)dst, j.len - j.direct);
-            }
+            copy_bounce(&j);
         }
     }
     if (!ok) require(abort_transfer());
     d.job.id = 0;
+
+    if (ok) d.request.completed += j.len;
+    if (d.request.cancelling) return;
+    if (ok && d.request.completed < d.request.len) {
+        start_chunk();
+        return;
+    }
+    d.request.id = 0;
     dma_done(j.id, ok ? MMAP_DMA_OK : MMAP_DMA_ERROR);
 }
 static void service(void) {
@@ -413,13 +409,20 @@ static void prepare_desc(size_t i, uintptr_t dst, uint32_t bytes) {
     p->buf_addr = (uint32_t)(dst >> 2);
     p->next_desc_addr = (uint32_t)((uintptr_t)(p + 1) >> 2);
 }
-mmap_dma_id_t driver_dma_start(mmap_paddr_t src, mmap_paddr_t dst, size_t len) {
+static void start_chunk(void) {
+    request_t *request = &d.request;
+    mmap_paddr_t src = request->src + request->completed;
+    mmap_paddr_t dst = request->dst + request->completed;
+    /* An aligned run can amortize one SD command over two pages. A fragment
+     * still ends at the next page boundary. Cancellation retires one command. */
+    size_t quantum = dst % PGSZ ? PGSZ - dst % PGSZ : 2 * PGSZ;
+    size_t len = min_size(request->len - request->completed, quantum);
     const aw_f101_extent_t *e = locate(src);
     size_t rel = src - e->offset;
-    require(d.depth && !d.job.id && len && len <= e->len - rel && len <= d.cfg.max_dma_bytes && !(rel % SECTOR) && !(dst % SECTOR) && contains((aw_f101_range_t){d.cfg.physical_pool.base, d.physical_used}, dst, len));
+    require(!d.job.id && len && len <= e->len - rel && !(rel % SECTOR) && !(dst % SECTOR));
     uint64_t lba = e->lba + rel / SECTOR;
     uint32_t blocks = (uint32_t)(len / SECTOR + (len % SECTOR != 0));
-    require(lba <= d.card->hci->mmc.lba && blocks <= (uint64_t)d.card->hci->mmc.lba - lba && d.next_id != UINT64_MAX);
+    require(lba <= d.card->hci->mmc.lba && blocks <= (uint64_t)d.card->hci->mmc.lba - lba);
     uint64_t arg = d.card->hci->mmc.high_capacity ? lba : lba * SECTOR;
     require(arg <= UINT32_MAX);
     size_t direct = len / SECTOR * SECTOR, n = 0;
@@ -460,18 +463,33 @@ mmap_dma_id_t driver_dma_start(mmap_paddr_t src, mmap_paddr_t dst, size_t len) {
     r->idie = SMHC_IDMAC_RECEIVE_INTERRUPT | DMA_ERROR_BITS;
     r->imask = SMHC_RINT_INTERRUPT_ERROR_BIT | SMHC_RINT_COMMAND_DONE | (blocks > 1 ? SMHC_RINT_AUTO_COMMAND_DONE : SMHC_RINT_DATA_OVER);
     r->gctrl |= SMHC_GCTRL_INTERRUPT_ENABLE;
-    d.job = (job_t){.id = d.next_id++, .len = len, .direct = direct, .dst = dst, .blocks = blocks, .started = time_us()};
+    d.job = (job_t){.id = request->id, .len = len, .direct = direct,
+                    .dst = dst, .blocks = blocks, .started = time_us()};
     r->dmac = SMHC_IDMAC_FIX_BURST | SMHC_IDMAC_IDMA_ON;
     io_sync();
     r->cmd = CMD_FLAGS | SMHC_CMD_DATA_EXPIRE | SMHC_CMD_WAIT_PRE_OVER | (blocks > 1 ? SMHC_CMD_SEND_AUTO_STOP | MMC_CMD_READ_MULTIPLE_BLOCK : MMC_CMD_READ_SINGLE_BLOCK);
     io_sync();
-    return d.job.id;
 }
-void driver_dma_kill(mmap_dma_id_t id) {
+mmap_dma_id_t driver_dma_start(mmap_paddr_t src, mmap_paddr_t dst, size_t len) {
+    const aw_f101_extent_t *extent = locate(src);
+    size_t rel = src - extent->offset;
+    require(d.depth && !d.request.id && !d.job.id && d.next_id != UINT64_MAX &&
+            len && len <= extent->len - rel && len <= d.cfg.max_dma_bytes &&
+            !(rel % SECTOR) && !(dst % SECTOR) &&
+            contains((aw_f101_range_t){d.cfg.physical_pool.base, d.physical_used}, dst, len));
+    d.request = (request_t){.id = d.next_id++, .src = src, .dst = dst, .len = len};
+    start_chunk();
+    return d.request.id;
+}
+size_t driver_dma_kill(mmap_dma_id_t id) {
     require(d.depth && id && id < d.next_id);
-    if (d.job.id != id) return;
-    require(cancel_read());
-    d.job.id = 0;
+    if (d.request.id != id) return 0;
+    d.request.cancelling = 1;
+    while (d.job.id) service();
+    size_t completed = d.request.completed;
+    d.request.id = 0;
+    pr_trace("baremmap cancel: retained %u of %u bytes\n", (unsigned)completed, (unsigned)d.request.len);
+    return completed;
 }
 
 extern void aw_f101_trap_entry(void);
