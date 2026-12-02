@@ -74,9 +74,10 @@ extern "C" void udelay(uint32_t us);
 extern "C" void flush_dcache_all(void);
 [[noreturn]] void RebootToFel()
 {
-	asm volatile("csrci mstatus, 8\n\t"
+	/* The mmap test can leave MPRV set. ROM needs physical data accesses. */
+	asm volatile("csrc mstatus, %0\n\t"
 		"csrw mie, zero"
-		::: "memory");
+		:: "r"((1u << 17) | 8u) : "memory");
 	auto useOscillator = [](uintptr_t address, uint32_t muxMask,
 		uint32_t dividerBits) {
 			auto* reg = reinterpret_cast<volatile uint32_t*>(address);

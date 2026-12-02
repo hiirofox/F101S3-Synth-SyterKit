@@ -1,9 +1,11 @@
 #define BAREMMAP_NO_SHORT_NAMES
 #include "mmap_driver_aw_f101.h"
 #include "baremmap.h"
+#include "../SynthAppFatFs.h"
 #include <cache.h>
 #include <timer.h>
 #include <drivers/intc/intc.h>
+#include <drivers/intc/plic.h>
 
 #if !defined(__riscv) || __riscv_xlen != 32
 #error F101 driver requires RV32
@@ -60,8 +62,17 @@ static struct {
 static uint8_t bounce[SECTOR] __attribute__((aligned(64)));
 
 static void die(void) __attribute__((noreturn));
-static void die(void) { __asm__ volatile("csrci mstatus, 8" ::: "memory"); for (;;) __asm__ volatile("wfi"); }
-static void require(int ok) { if (!ok) die(); }
+static void die(void) {
+    __asm__ volatile("csrc mstatus, %0" :: "r"(MIE_BIT | MPRV_BIT) : "memory");
+    sys_reset();
+    for (;;) __asm__ volatile("wfi");
+}
+#define require(ok) do { \
+    if (!(ok)) { \
+        pr_err("baremmap driver invariant failed at line %d\n", __LINE__); \
+        die(); \
+    } \
+} while (0)
 static size_t min_size(size_t a, size_t b) { return a < b ? a : b; }
 static uint64_t end(aw_f101_range_t r) { return (uint64_t)r.base + r.size; }
 static int aligned_range(aw_f101_range_t r, size_t align) {
@@ -113,7 +124,7 @@ static int build_extents(const aw_f101_config_t *cfg, FIL *file, sdmmc_pdata_t *
     DWORD *old = file->cltbl;
     cfg->clmt[0] = (DWORD)cfg->clmt_words;
     file->cltbl = cfg->clmt;
-    FRESULT result = f_lseek(file, CREATE_LINKMAP);
+    FRESULT result = synth_f_lseek(file, CREATE_LINKMAP);
     file->cltbl = old;
     if (result != FR_OK || cfg->clmt[0] > cfg->clmt_words || cfg->clmt[0] < 2) return 0;
     size_t left = (size_t)file->obj.objsize, off = 0, n = 0;
@@ -267,6 +278,29 @@ static int abort_transfer(void) {
     if (!card_ready()) return 0;
     clear_irq();
     release_buffers(&d.job);
+    return 1;
+}
+static int cancel_read(void) {
+    /* Retire an in-flight short read without interrupting the card mid-CMD18.
+     * The core already cancelled this job, so do not publish its data. */
+    uint32_t ended = d.job.blocks > 1 ? SMHC_RINT_AUTO_COMMAND_DONE : SMHC_RINT_DATA_OVER;
+    uint32_t complete = ended | SMHC_RINT_COMMAND_DONE;
+    while (!expired(d.job.started)) {
+        d.job.events |= d.reg->rint;
+        d.job.dma_events |= d.reg->idst;
+        if ((d.job.events & SMHC_RINT_INTERRUPT_ERROR_BIT) || (d.job.dma_events & DMA_ERROR_BITS))
+            break;
+        if ((d.job.events & complete) == complete && (d.job.dma_events & SMHC_IDMAC_RECEIVE_INTERRUPT)) {
+            if (!stop_engine() || !card_ready()) break;
+            release_buffers(&d.job);
+            return 1;
+        }
+    }
+    if (!abort_transfer()) {
+        pr_err("baremmap cancel: blocks=%u rint=%08x idst=%08x status=%08x\n",
+               d.job.blocks, d.job.events, d.job.dma_events, d.reg->status);
+        return 0;
+    }
     return 1;
 }
 static void finish_transfer(int ok) {
@@ -436,12 +470,12 @@ mmap_dma_id_t driver_dma_start(mmap_paddr_t src, mmap_paddr_t dst, size_t len) {
 void driver_dma_kill(mmap_dma_id_t id) {
     require(d.depth && id && id < d.next_id);
     if (d.job.id != id) return;
-    require(abort_transfer());
+    require(cancel_read());
     d.job.id = 0;
 }
 
-extern void __real_riscv_handle_exception(void *regs);
-void __wrap_riscv_handle_exception(void *frame) {
+extern void aw_f101_trap_entry(void);
+__attribute__((visibility("hidden"))) void aw_f101_handle_trap(void *frame) {
     trap_frame_t *r = frame;
     if (d.enabled && (r->status & MPP_MASK) == MPP_M && r->cause == 13 && contains(d.cfg.virtual_window, r->badvaddr, 1) && !page_present(r->badvaddr)) {
         require(!d.depth && !d.faulting);
@@ -452,7 +486,10 @@ void __wrap_riscv_handle_exception(void *frame) {
         require(page_present(r->badvaddr));
         return;
     }
-    __real_riscv_handle_exception(frame);
+    if ((r->cause & (1u << 31)) && intc_handle_irq(r->cause & ~(1u << 31))) return;
+    pr_err("baremmap trap: cause=%08x epc=%08x addr=%08x status=%08x\n",
+           r->cause, r->epc, r->badvaddr, r->status);
+    die();
 }
 int aw_f101_enable(void) {
     if (!d.prepared || d.enabled || d.depth || d.job.id) return 0;
@@ -463,8 +500,21 @@ int aw_f101_enable(void) {
     __asm__ volatile("csrrc %0, mstatus, %1" : "=r"(old_status) : "r"(MIE_BIT | MPRV_BIT) : "memory");
     mask_irq();
     clear_irq();
+    uint32_t old_vector = CSR_READ(mtvec);
+    CSR_WRITE(mtvec, (uintptr_t)aw_f101_trap_entry);
+    if (sunxi_plic_startup() != 0) {
+        CSR_WRITE(mtvec, old_vector);
+        CSR_WRITE(mstatus, old_status);
+        return 0;
+    }
+    __asm__ volatile("csrci mstatus, 8" ::: "memory");
     irq_install_handler(SMHC0_IRQ, smhc_irq, 0);
-    if (irq_enable(SMHC0_IRQ) != 0) { CSR_WRITE(mstatus, old_status); return 0; }
+    if (irq_enable(SMHC0_IRQ) != 0) {
+        arch_interrupt_exit();
+        CSR_WRITE(mtvec, old_vector);
+        CSR_WRITE(mstatus, old_status);
+        return 0;
+    }
     CSR_WRITE(pmpaddr0, 0x3fffffffu);
     CSR_WRITE(pmpcfg0, (CSR_READ(pmpcfg0) & ~0xffu) | 0x1fu);
     if ((CSR_READ(pmpcfg0) & 0x1fu) != 0x1fu || CSR_READ(pmpaddr0) < 0x1fffffffu) die();

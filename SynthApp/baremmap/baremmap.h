@@ -1,6 +1,6 @@
 #ifndef BAREMMAP_H
 #define BAREMMAP_H
-#include "mmap_driver_emu.h"
+#include "mmap_driver_aw_f101.h"
 
 #ifndef BAREMMAP_MAX_SLOTS
 #define BAREMMAP_MAX_SLOTS 4096

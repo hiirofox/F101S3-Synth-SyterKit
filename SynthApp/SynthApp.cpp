@@ -2,11 +2,12 @@
 #include <math.h>
 #include <stdint.h>
 #include <stdarg.h>
+#include <string.h>
 
 #include "SynthApp.h"
 #include "WaveOut.h"
 #include "utils.h"
-
+#include "BaremmapTest.h"
 
 constexpr static int NumSamples = 512;
 constexpr static float SampleRate = 44100.;
@@ -52,6 +53,7 @@ int RunSynth(void)
 	return -1;
 }
 
+
 char cmd[256];
 int SynthApp(void)//tty
 {
@@ -67,9 +69,22 @@ int SynthApp(void)//tty
 		{
 			RebootToFel();
 		}
+		else if (strcmp(cmd, "testmmap") == 0 || strncmp(cmd, "testmmap ", 9) == 0)
+		{
+			BareMmapTest(cmd + 8);
+		}
+		else if (strcmp(cmd, "mmapperf") == 0 || strncmp(cmd, "mmapperf ", 9) == 0)
+		{
+			BareMmapPerf(cmd + 8);
+		}
+		else if (strcmp(cmd, "testsd") == 0)
+		{
+			SdcardTest();
+		}
 		else
 		{
 			MyPrintf("Unknown command: %s\n", cmd);
 		}
+
 	}
 }
