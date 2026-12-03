@@ -41,6 +41,20 @@
 #define SUNXI_USB_WRITE_TIMEOUT_MS    100U
 
 static uint8_t sunxi_usb_ep0_buffer[SUNXI_USB_EP0_BUFFER_SIZE];
+/* Control-IN responses can outlive their function callback and its buffer. */
+static uint8_t ep0_tx_buffer[SUNXI_USB_EP0_BUFFER_SIZE];
+static uint32_t ep0_tx_offset;
+static uint32_t ep0_tx_length;
+static bool ep0_tx_pending;
+static bool ep0_tx_zlp;
+
+static void sunxi_usb_cancel_setup_tx(void)
+{
+	ep0_tx_pending = false;
+	ep0_tx_zlp = false;
+}
+
+static int sunxi_usb_send_setup_packet(void);
 
 static sunxi_ubuf_t sunxi_ubuf;
 static sunxi_udc_t sunxi_udc_source;
@@ -112,6 +126,7 @@ static void sunxi_usb_reset_transfer_state(bool notify_function)
 	sunxi_udc_source.bulk_ep_max = HIGH_SPEED_EP_MAX_PACKET_SIZE;
 	sunxi_udc_source.fifo_size = BULK_FIFOSIZE;
 	sunxi_udc_source.ep0_stage = 0;
+	sunxi_usb_cancel_setup_tx();
 	memset(&sunxi_udc_source.standard_reg, 0, sizeof(sunxi_udc_source.standard_reg));
 
 	if (sunxi_udc_source.usbc_hd == 0)
@@ -201,8 +216,7 @@ static int sunxi_usb_write_complete(uintptr_t husb, uint32_t ep_type, uint32_t c
 			usb_device_ctrl_clear_setup_end(husb);
 		}
 
-		/* Clear IRQ */
-		usb_controller_int_clear_ep_pending(husb, USBC_EP_TYPE_TX, SUNXI_USB_CTRL_EP_INDEX);
+		/* The interrupt for this transmit advances the control transfer. */
 		return 0;
 	}
 
@@ -310,7 +324,10 @@ static int sunxi_usb_read_ep0_data(void *buffer, uint32_t buffer_size, bool setu
 		ret = -1;
 		goto out;
 	}
-	sunxi_usb_read_complete(sunxi_udc_source.usbc_hd, USBC_EP_TYPE_EP0, 1);
+	/* Leave the control-IN data stage open after acknowledging SETUP. */
+	bool control_in = setup_packet && (sunxi_udc_source.standard_reg.request_type & USB_DIR_IN) &&
+			  sunxi_udc_source.standard_reg.length != 0U;
+	sunxi_usb_read_complete(sunxi_udc_source.usbc_hd, USBC_EP_TYPE_EP0, !control_in);
 
 out:
 	usb_controller_select_active_ep(sunxi_udc_source.usbc_hd, old_ep_index);
@@ -373,6 +390,7 @@ static int ep0_recv_op(void)
 
 	/* clear stall status */
 	if (usb_device_get_ep_stall(sunxi_udc_source.usbc_hd, USBC_EP_TYPE_EP0)) {
+		sunxi_usb_cancel_setup_tx();
 		printk_error("USB: handle_ep0: ep0 stall\n");
 		usb_device_ep_clear_stall(sunxi_udc_source.usbc_hd, USBC_EP_TYPE_EP0);
 		ret = -1;
@@ -383,11 +401,33 @@ static int ep0_recv_op(void)
 	if (usb_device_ctrl_get_setup_end(sunxi_udc_source.usbc_hd)) {
 		usb_device_ctrl_clear_setup_end(sunxi_udc_source.usbc_hd);
 		sunxi_udc_source.ep0_stage = 0;
+		sunxi_usb_cancel_setup_tx();
+	}
+
+	if (ep0_tx_pending && !usb_device_get_read_data_ready(sunxi_udc_source.usbc_hd, USBC_EP_TYPE_EP0)) {
+		if (!usb_device_get_write_data_ready(sunxi_udc_source.usbc_hd, USBC_EP_TYPE_EP0)) {
+			ret = sunxi_usb_send_setup_packet();
+			if (ret != 0)
+				usb_device_ep_send_stall(sunxi_udc_source.usbc_hd, USBC_EP_TYPE_EP0);
+		}
+		goto ep0_recv_op_err;
 	}
 
 	/* Check if read data on EP0 is ready */
 	if (usb_device_get_read_data_ready(sunxi_udc_source.usbc_hd, USBC_EP_TYPE_EP0)) {
 		uint32_t status;
+		sunxi_usb_cancel_setup_tx();
+
+		/* A control-IN status OUT packet has no setup bytes. */
+		if (usb_controller_read_len_from_fifo(sunxi_udc_source.usbc_hd, USBC_EP_TYPE_EP0) == 0U &&
+		    !sunxi_udc_source.ep0_stage) {
+			sunxi_usb_read_complete(sunxi_udc_source.usbc_hd, USBC_EP_TYPE_EP0, 1);
+			if (sunxi_udc_source.address) {
+				ret = sunxi_usb_perform_set_address(sunxi_udc_source.address & 0xff);
+				sunxi_udc_source.address = 0;
+			}
+			goto ep0_recv_op_err;
+		}
 
 		if (!sunxi_udc_source.ep0_stage) {
 			status = sunxi_usb_read_ep0_data(
@@ -918,6 +958,7 @@ sunxi_usb_init_fail:
 	}
 	if (sunxi_udc_source.usbc_hd) {
 		usb_controller_close_otg(sunxi_udc_source.usbc_hd);
+		sunxi_udc_source.usbc_hd = 0;
 	}
 	sunxi_usb_clock_deinit();
 	sunxi_usb_platform_deinit(&sunxi_usb_config);
@@ -926,6 +967,28 @@ sunxi_usb_init_fail:
 sunxi_usb_init_platform_fail:
 	sunxi_usb_platform_deinit(&sunxi_usb_config);
 	return -1;
+}
+
+void sunxi_usb_deinit(void)
+{
+	uintptr_t handle = sunxi_udc_source.usbc_hd;
+
+	if (handle == 0)
+		return;
+
+	irq_disable((int)sunxi_usb_config.irq);
+	irq_free_handler((int)sunxi_usb_config.irq);
+	usb_device_connect_switch(handle, USBC_DEVICE_SWITCH_OFF);
+	sunxi_usb_reset_transfer_state(false);
+	usb_dma_release(sunxi_udc_source.dma_recv_channal);
+	usb_dma_release(sunxi_udc_source.dma_send_channal);
+	if (sunxi_udev_active != NULL && sunxi_udev_active->state_exit != NULL)
+		sunxi_udev_active->state_exit();
+	usb_controller_close_otg(handle);
+	sunxi_udc_source.usbc_hd = 0;
+	sunxi_usb_clock_deinit();
+	sunxi_usb_platform_deinit(&sunxi_usb_config);
+	sunxi_udev_active = NULL;
 }
 
 void sunxi_usb_ep_reset(void)
@@ -1140,23 +1203,37 @@ int sunxi_usb_get_dma_rx_status(void)
 	return usb_dma_rx_error ? -1 : 0;
 }
 
-int sunxi_usb_send_setup(uint32_t length, const void *buffer)
+static int sunxi_usb_send_setup_packet(void)
 {
-	uint32_t fifo = 0;
+	uintptr_t handle = sunxi_udc_source.usbc_hd;
+	uint32_t fifo = usb_controller_select_fifo(handle, SUNXI_USB_CTRL_EP_INDEX);
+	uint32_t length = min(ep0_tx_length - ep0_tx_offset, USBC_EP0_FIFOSIZE);
 
-	if (length > USBC_EP0_FIFOSIZE || (length != 0U && buffer == NULL) || sunxi_udc_source.usbc_hd == 0U)
+	if (length && usb_controller_write_packet(handle, fifo, length, ep0_tx_buffer + ep0_tx_offset) != length) {
+		sunxi_usb_cancel_setup_tx();
 		return -1;
-
-	if (!length) {
-		/* sent zero packet */
-		return sunxi_usb_write_complete(sunxi_udc_source.usbc_hd, USBC_EP_TYPE_EP0, 1);
 	}
 
-	fifo = usb_controller_select_fifo(sunxi_udc_source.usbc_hd, SUNXI_USB_CTRL_EP_INDEX);
-	if (usb_controller_write_packet(sunxi_udc_source.usbc_hd, fifo, length, buffer) != length)
+	ep0_tx_offset += length;
+	if (!length)
+		ep0_tx_zlp = false;
+	ep0_tx_pending = ep0_tx_offset < ep0_tx_length || ep0_tx_zlp;
+	return sunxi_usb_write_complete(handle, USBC_EP_TYPE_EP0, !ep0_tx_pending);
+}
+
+int sunxi_usb_send_setup(uint32_t length, const void *buffer)
+{
+	if (length > sizeof(ep0_tx_buffer) || (length != 0U && buffer == NULL) || sunxi_udc_source.usbc_hd == 0U)
 		return -1;
 
-	return sunxi_usb_write_complete(sunxi_udc_source.usbc_hd, USBC_EP_TYPE_EP0, 1);
+	if (length)
+		memcpy(ep0_tx_buffer, buffer, length);
+	ep0_tx_offset = 0;
+	ep0_tx_length = length;
+	ep0_tx_zlp = (sunxi_udc_source.standard_reg.request_type & USB_DIR_IN) &&
+		     length != 0U && length % USBC_EP0_FIFOSIZE == 0U &&
+		     length < sunxi_udc_source.standard_reg.length;
+	return sunxi_usb_send_setup_packet();
 }
 
 int sunxi_usb_set_address(uint32_t address)

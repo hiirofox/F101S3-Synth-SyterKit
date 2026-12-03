@@ -20,7 +20,8 @@ LIBM := $(shell "$(XUANTIE_GCC)" $(MULTILIB_FLAGS) -print-file-name=libm.a)
 # Use newlib's C headers through the libstdc++ compatibility wrappers.
 HEADER_FLAGS := --sysroot="$(SYSROOT)" -nostdinc++ \
 	-isystem "$(LIBSTDCXX_INCLUDE)" -isystem "$(LIBSTDCXX_ILP32)" \
-	-D_GLIBCXX_INCLUDE_NEXT_C_HEADERS
+	-D_GLIBCXX_INCLUDE_NEXT_C_HEADERS \
+	-idirafter "$(SDK_ROOT)/include" -idirafter "$(SDK_ROOT)/arch/riscv/include"
 SYNTH_CXXFLAGS := -std=gnu++2a -ffreestanding -fno-exceptions -O3 \
 	-fvectorize -fslp-vectorize -fno-rtti
 

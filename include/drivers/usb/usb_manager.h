@@ -55,6 +55,9 @@ void sunxi_usb_attach_function(const sunxi_usb_function_t *function);
  */
 int sunxi_usb_init(void);
 
+/** @brief Disconnect and release the USB device controller and its IRQ. */
+void sunxi_usb_deinit(void);
+
 /**
  * @brief Print USB controller and endpoint registers for diagnostics.
  *
@@ -105,7 +108,7 @@ int sunxi_usb_start_recv_by_dma(void *mem_base, uint32_t length);
 int sunxi_usb_get_dma_rx_status(void);
 
 /**
- * @brief Send a control transfer response through endpoint zero.
+ * @brief Send a control transfer response through endpoint zero (up to 512 bytes).
  *
  * @param length Number of response bytes.
  * @param buffer Response data, or NULL for a zero-length response.

@@ -52,12 +52,13 @@ int RunSynth(void)
 UsbMidi umidi;
 void RunUsbMidiTest()
 {
+	umidi.Init();
 	for (;;)
 	{
 		if (IsTtyCancel())break;
 		udelay(10000);
 
-		while (umidi.HasMidiRecv())
+		while (umidi.RecvMidi())
 		{
 			if (umidi.IsNoteOn())
 			{
@@ -94,8 +95,16 @@ void RunUsbMidiTest()
 				int ch = umidi.GetChannel();
 				MyPrintf("ModWheel: ch=%d value=%f\n", ch, value);
 			}
+			else if (umidi.IsCC())
+			{
+				int number = umidi.GetCCNumber();
+				int value = umidi.GetCCValue();
+				int ch = umidi.GetChannel();
+				MyPrintf("CC: ch=%d number=%d value=%d\n", ch, number, value);
+			}
 		}
 	}
+	umidi.Close();
 }
 
 char cmd[256];
