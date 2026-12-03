@@ -22,7 +22,7 @@ HEADER_FLAGS := --sysroot="$(SYSROOT)" -nostdinc++ \
 	-isystem "$(LIBSTDCXX_INCLUDE)" -isystem "$(LIBSTDCXX_ILP32)" \
 	-D_GLIBCXX_INCLUDE_NEXT_C_HEADERS
 SYNTH_CXXFLAGS := -std=gnu++2a -ffreestanding -fno-exceptions -O3 \
-	-fvectorize -fslp-vectorize
+	-fvectorize -fslp-vectorize -fno-rtti
 
 .PHONY: all clean
 SYNTH_SOURCE := $(abspath SynthApp.cpp)

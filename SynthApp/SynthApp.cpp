@@ -8,6 +8,7 @@
 #include "WaveOut.h"
 #include "utils.h"
 #include "BaremmapTest.h"
+#include "UsbMidi.h"
 
 constexpr static int NumSamples = 512;
 constexpr static float SampleRate = 44100.;
@@ -15,13 +16,9 @@ float recl[NumSamples];
 float recr[NumSamples];
 float wavl[NumSamples];
 float wavr[NumSamples];
-
 WaveOut wo;
-
 float t = 0.;
-
 uint64_t timeProc = 0, timeCycle = 0;
-
 int RunSynth(void)
 {
 	wo.Init(SampleRate, NumSamples, 2);
@@ -52,7 +49,54 @@ int RunSynth(void)
 	wo.Close();
 	return -1;
 }
+UsbMidi umidi;
+void RunUsbMidiTest()
+{
+	for (;;)
+	{
+		if (IsTtyCancel())break;
+		udelay(10000);
 
+		while (umidi.HasMidiRecv())
+		{
+			if (umidi.IsNoteOn())
+			{
+				int note = umidi.GetNote();
+				float vel = umidi.GetVelocity();
+				int ch = umidi.GetChannel();
+				MyPrintf("NoteOn: ch=%d note=%d vel=%f\n", ch, note, vel);
+			}
+			else if (umidi.IsNoteOff())
+			{
+				int note = umidi.GetNote();
+				int ch = umidi.GetChannel();
+				MyPrintf("NoteOff: ch=%d note=%d\n", ch, note);
+			}
+			else if (umidi.IsSustainPedalOn())
+			{
+				int ch = umidi.GetChannel();
+				MyPrintf("SustainPedalOn: ch=%d\n", ch);
+			}
+			else if (umidi.IsSustainPedalOff())
+			{
+				int ch = umidi.GetChannel();
+				MyPrintf("SustainPedalOff: ch=%d\n", ch);
+			}
+			else if (umidi.IsPitchWheel())
+			{
+				float value = umidi.GetPitchWheel();
+				int ch = umidi.GetChannel();
+				MyPrintf("PitchWheel: ch=%d value=%f\n", ch, value);
+			}
+			else if (umidi.IsModWheel())
+			{
+				float value = umidi.GetModWheel();
+				int ch = umidi.GetChannel();
+				MyPrintf("ModWheel: ch=%d value=%f\n", ch, value);
+			}
+		}
+	}
+}
 
 char cmd[256];
 int SynthApp(void)//tty
@@ -64,6 +108,10 @@ int SynthApp(void)//tty
 		if (strcmp(cmd, "runsyn") == 0)
 		{
 			RunSynth();
+		}
+		else if (strcmp(cmd, "runmidi") == 0)
+		{
+			RunUsbMidiTest();
 		}
 		else if (strcmp(cmd, "rb2fel") == 0)
 		{
