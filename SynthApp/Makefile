@@ -8,8 +8,8 @@ XUANTIE_ROOT ?= $(SDK_ROOT)/toolchains/Xuantie-900-gcc-elf-newlib-x86_64-V3.2.0
 
 LLVM_CC := $(LLVM_ROOT)/bin/clang
 CXX := $(LLVM_ROOT)/bin/clang++
+LLVM_LD := $(LLVM_ROOT)/bin/ld.lld
 XUANTIE_GCC := $(XUANTIE_ROOT)/bin/riscv64-unknown-elf-gcc
-XUANTIE_LD := $(XUANTIE_ROOT)/bin/riscv64-unknown-elf-ld
 SYSROOT := $(XUANTIE_ROOT)/riscv64-unknown-elf
 LIBSTDCXX_INCLUDE := $(SYSROOT)/include/c++/14.1.1
 LIBSTDCXX_ILP32 := $(LIBSTDCXX_INCLUDE)/riscv64-unknown-elf/rv32imac/ilp32
@@ -24,7 +24,7 @@ HEADER_FLAGS := --sysroot="$(SYSROOT)" -nostdinc++ \
 	-D_GLIBCXX_INCLUDE_NEXT_C_HEADERS \
 	-idirafter "$(SDK_ROOT)/include" -idirafter "$(SDK_ROOT)/arch/riscv/include"
 SYNTH_CXXFLAGS := -std=gnu++2a -ffreestanding -fno-exceptions -O3 \
-	-fvectorize -fslp-vectorize -fno-rtti
+	-fvectorize -fslp-vectorize -fno-rtti -flto
 
 .PHONY: all clean
 SYNTH_SOURCE := $(abspath SynthApp.cpp)
@@ -54,10 +54,11 @@ COREMARK_CPPFLAGS := --sysroot="$(SYSROOT)" -Icoremark -Icoremark/barebones \
 
 all: $(SYNTH_OBJ)
 
-# Fold in libm only. Resolve compiler helpers at the final firmware link,
-# where SyterKit provides its own RV32 helpers and the linker also sees -lgcc.
+# Lower Clang LTO bitcode to a relocatable ELF here. The SDK still links the
+# firmware with GCC, resolving compiler helpers at the final link.
 $(SYNTH_OBJ): $(SYNTH_COMPILED_OBJ) $(MMAP_OBJECTS) $(COREMARK_OBJECTS) $(LIBM)
-	"$(XUANTIE_LD)" -m elf32lriscv -r -o "$@" $^
+	@test -x "$(LLVM_LD)" || { echo "Missing C907 LTO linker: $(LLVM_LD)" >&2; exit 1; }
+	"$(LLVM_LD)" -m elf32lriscv -r --lto-O3 -o "$@" $^
 	@printf '%s: %s\n' "$@" '$(abspath $(MMAP_INPUTS) $(COREMARK_INPUTS))' > "$(SYNTH_DEP)"
 
 $(SYNTH_COMPILED_OBJ): $(SYNTH_SOURCE) Makefile

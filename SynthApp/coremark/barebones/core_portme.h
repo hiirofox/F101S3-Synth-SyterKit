@@ -134,6 +134,11 @@ typedef ee_u32 CORE_TICKS;
 #define MEM_METHOD MEM_STATIC
 #endif
 
+#if MEM_METHOD == MEM_STATIC
+/* CoreMark casts the start of this byte array to list_head *. */
+extern ee_u8 static_memblk[] __attribute__((aligned(4)));
+#endif
+
 /* Configuration : MULTITHREAD
         Define for parallel execution
 
