@@ -6,6 +6,7 @@ SDK_ROOT := $(abspath ..)
 LLVM_ROOT ?= $(SDK_ROOT)/toolchains/XuanTie-C907-LLVM-ELF/install
 XUANTIE_ROOT ?= $(SDK_ROOT)/toolchains/Xuantie-900-gcc-elf-newlib-x86_64-V3.2.0
 
+LLVM_CC := $(LLVM_ROOT)/bin/clang
 CXX := $(LLVM_ROOT)/bin/clang++
 XUANTIE_GCC := $(XUANTIE_ROOT)/bin/riscv64-unknown-elf-gcc
 XUANTIE_LD := $(XUANTIE_ROOT)/bin/riscv64-unknown-elf-ld
@@ -41,13 +42,23 @@ MMAP_FLAGS := $(KBUILD_CPPFLAGS) $(KBUILD_CFLAGS) $(MMAP_OPT) -g \
 	-DSIZE_MAX=__SIZE_MAX__ -DUINTPTR_MAX=__UINTPTR_MAX__ \
 	-DUINT32_MAX=__UINT32_MAX__ -DUINT64_MAX=__UINT64_MAX__ '-DUINT64_C(x)=__UINT64_C(x)'
 
+COREMARK_SOURCES := coremark/core_list_join.c coremark/core_main.c \
+	coremark/core_matrix.c coremark/core_state.c coremark/core_util.c \
+	coremark/barebones/core_portme.c
+COREMARK_INPUTS := $(COREMARK_SOURCES) coremark/coremark.h coremark/barebones/core_portme.h
+COREMARK_PREFIX := $(SYNTH_OBJ:.o=).coremark.
+COREMARK_OBJECTS := $(addprefix $(COREMARK_PREFIX),$(notdir $(COREMARK_SOURCES:.c=.o)))
+COREMARK_FLAGS := $(TARGET_FLAGS) -std=gnu11 -ffreestanding -O3 -fvectorize -fslp-vectorize
+COREMARK_CPPFLAGS := --sysroot="$(SYSROOT)" -Icoremark -Icoremark/barebones \
+	-DPERFORMANCE_RUN=1 -DITERATIONS=0 '-DCOMPILER_FLAGS="$(COREMARK_FLAGS)"'
+
 all: $(SYNTH_OBJ)
 
 # Fold in libm only. Resolve compiler helpers at the final firmware link,
 # where SyterKit provides its own RV32 helpers and the linker also sees -lgcc.
-$(SYNTH_OBJ): $(SYNTH_COMPILED_OBJ) $(MMAP_OBJECTS) $(LIBM)
+$(SYNTH_OBJ): $(SYNTH_COMPILED_OBJ) $(MMAP_OBJECTS) $(COREMARK_OBJECTS) $(LIBM)
 	"$(XUANTIE_LD)" -m elf32lriscv -r -o "$@" $^
-	@printf '%s: %s\n' "$@" '$(abspath $(MMAP_INPUTS))' > "$(SYNTH_DEP)"
+	@printf '%s: %s\n' "$@" '$(abspath $(MMAP_INPUTS) $(COREMARK_INPUTS))' > "$(SYNTH_DEP)"
 
 $(SYNTH_COMPILED_OBJ): $(SYNTH_SOURCE) Makefile
 	@mkdir -p "$(dir $@)"
@@ -61,8 +72,19 @@ $(SYNTH_OBJ:.o=).$(notdir $(1)).o: $(1) Makefile
 endef
 $(foreach source,$(MMAP_SOURCES),$(eval $(call compile_mmap,$(source))))
 
+$(COREMARK_PREFIX)core_main.o: private COREMARK_ENTRY := -Dmain=coremark_main
+
+$(COREMARK_PREFIX)%.o: coremark/%.c Makefile
+	@mkdir -p "$(dir $@)"
+	"$(LLVM_CC)" $(COREMARK_CPPFLAGS) $(COREMARK_FLAGS) $(COREMARK_ENTRY) -MMD -MP -c "$<" -o "$@"
+
+$(COREMARK_PREFIX)core_portme.o: coremark/barebones/core_portme.c Makefile
+	@mkdir -p "$(dir $@)"
+	"$(LLVM_CC)" $(COREMARK_CPPFLAGS) $(COREMARK_FLAGS) -MMD -MP -c "$<" -o "$@"
+
 clean:
 	$(RM) "$(SYNTH_OBJ)" "$(SYNTH_COMPILED_OBJ)" "$(SYNTH_DEP)" \
-		$(SYNTH_COMPILED_OBJ:.o=.d) $(MMAP_OBJECTS) $(MMAP_OBJECTS:.o=.d)
+		$(SYNTH_COMPILED_OBJ:.o=.d) $(MMAP_OBJECTS) $(MMAP_OBJECTS:.o=.d) \
+		$(COREMARK_OBJECTS) $(COREMARK_OBJECTS:.o=.d)
 
--include $(SYNTH_COMPILED_OBJ:.o=.d) $(MMAP_OBJECTS:.o=.d)
+-include $(SYNTH_COMPILED_OBJ:.o=.d) $(MMAP_OBJECTS:.o=.d) $(COREMARK_OBJECTS:.o=.d)

@@ -9,6 +9,7 @@
 #include "utils.h"
 #include "BaremmapTest.h"
 #include "UsbMidi.h"
+extern "C" int coremark_main(void);
 
 constexpr static int NumSamples = 512;
 constexpr static float SampleRate = 44100.;
@@ -138,7 +139,11 @@ int SynthApp(void)//tty
 		{
 			SdcardTest();
 		}
-		else
+		else if (strcmp(cmd, "coremark") == 0)
+		{
+			coremark_main();
+		}
+		else if (len > 0)
 		{
 			MyPrintf("Unknown command: %s\n", cmd);
 		}

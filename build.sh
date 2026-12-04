@@ -2,15 +2,31 @@
 set -euo pipefail
 
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
-export CROSS_COMPILE="${CROSS_COMPILE:-$PWD/toolchains/Xuantie-900-gcc-elf-newlib-x86_64-V3.2.0/bin/riscv64-unknown-elf-}"
+xuantie_root="$PWD/toolchains/Xuantie-900-gcc-elf-newlib-x86_64-V3.2.0"
+llvm_root="$PWD/toolchains/XuanTie-C907-LLVM-ELF/install"
+riscv_prefix="$xuantie_root/bin/riscv64-unknown-elf-"
 jobs=${JOBS:-$(nproc)}
 
-make O=out yuzukineko_rv32_sram_defconfig
-make O=out -j"$jobs" flash-boot
+# Command-line make variables take precedence over inherited toolchain settings.
+make_toolchain=(
+    "CROSS_COMPILE=$riscv_prefix"
+    "CC=${riscv_prefix}gcc"
+    "AR=${riscv_prefix}ar"
+    "LD=${riscv_prefix}ld"
+    "NM=${riscv_prefix}nm"
+    "OBJCOPY=${riscv_prefix}objcopy"
+    "OBJDUMP=${riscv_prefix}objdump"
+    "SIZE=${riscv_prefix}size"
+    "XUANTIE_ROOT=$xuantie_root"
+    "LLVM_ROOT=$llvm_root"
+)
+
+make "${make_toolchain[@]}" O=out yuzukineko_rv32_sram_defconfig
+make "${make_toolchain[@]}" O=out -j"$jobs" flash-boot
 
 app_out=out/synthapp-psram
-make O="$app_out" yuzukineko_rv32_synthapp_defconfig
-make O="$app_out" -j"$jobs" synthapp
+make "${make_toolchain[@]}" O="$app_out" yuzukineko_rv32_synthapp_defconfig
+make "${make_toolchain[@]}" O="$app_out" -j"$jobs" synthapp
 
 payload="$app_out/build/yuzukineko/app_dram/synthapp/synthapp_dram"
 python3 tools/pack_fard.py \
